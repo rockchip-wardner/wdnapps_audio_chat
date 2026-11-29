@@ -452,7 +452,7 @@ const Qwen3Asr = {
   wsTimer: null,
   snapshot: null,
   rounds: [],
-  // 当前 rounds 是**哪一次识别**产生的（file / video / board / browser）。
+  // 当前 rounds 是**哪一次识别**产生的（file / video / browser）。
   //
   // 为什么必须记：视频字幕是按播放头去 rounds 里取轮的，而 rounds 在
   // 「切换来源」时**不会**自动清 —— 于是切到「含音轨的视频」后，字幕会
@@ -479,8 +479,7 @@ const Qwen3Asr = {
   _file: null,
   _path: "",
   _starting: false,
-  _source: "file",        // file / video / board / browser
-  _boardState: null,      // 板载采集进程状态（后端返回）
+  _source: "file",        // file / video / browser
 
   /* ---------------- 视频播放（含音轨的视频来源） ---------------- */
   _fileBlobUrl: "",        // 本机上传的 blob URL（要 revoke）
@@ -812,8 +811,6 @@ const Qwen3Asr = {
     $("asr-mode")?.addEventListener("change", () => this._applyMode());
     $("asr-mic-btn")?.addEventListener("click", () => this._liveToggle());
     $("asr-mic-stop-btn")?.addEventListener("click", () => this._liveAbort());
-    $("asr-board-start")?.addEventListener("click", () => this._boardStart());
-    $("asr-board-stop")?.addEventListener("click", () => this._boardStop());
 
     // 实时翻译（流式同传）—— 开关 / 目标语言 / 启用翻译模型
     $("asr-tr-enabled")?.addEventListener("change", (e) => {
@@ -1041,11 +1038,10 @@ const Qwen3Asr = {
    * 四种来源：
    *   file    音频文件（本机上传 / 设备端路径）
    *   video   含音轨的视频（同一套控件，accept 换成视频）
-   *   board   板载麦克风（设备端 ALSA，独立进程采集）
    *   browser 浏览器麦克风（getUserMedia）
    * ------------------------------------------------------------------ */
   _switchSource(kind) {
-    const valid = ["file", "video", "board", "browser"];
+    const valid = ["file", "video", "browser"];
     const prev = this._source;
     this._source = valid.includes(kind) ? kind : "file";
     const kind_ = this._source;
@@ -1079,14 +1075,9 @@ const Qwen3Asr = {
     const filePanel = $("asr-panel-file");
     if (filePanel) filePanel.classList.toggle("hidden", !isFile);
 
-    const boardPanel = $("asr-panel-board");
-    if (boardPanel) {
-      boardPanel.classList.toggle("hidden", kind_ !== "board");
-    }
-    const browserPanel = $("asr-panel-browser");
-    if (browserPanel) {
-      browserPanel.classList.toggle("hidden", kind_ !== "browser");
-    }
+    // ⚠️ **浏览器麦的采集面板不在「输入来源」里了**（2026-11-28）⇒ 它
+    //    搬到**「实时识别」**那一区（``#asr-rec-mic``）⇒ 显隐由
+    //    ``_syncRecUi`` 管（按**当前来源** + feature flag）。
 
     // 文件与视频：只差「接受什么类型」和一句说明
     const fileInput = $("asr-file");
@@ -1109,7 +1100,7 @@ const Qwen3Asr = {
     }
 
     this._syncSourceUi();
-    this._syncLiveUi();          // 实时区块的显隐由「flag + 当前来源」共同决定
+    this._syncRecUi();          // 实时区块的显隐由「flag + 当前来源」共同决定
     this._syncVideoPlayer();     // 视频来源才有播放器
     this._syncAudioPlayer();     // 音频文件源的播放器（2026-11-21，同传的播放头）
     this._interpSyncUi();        // 播放时机的可用性跟着来源走
@@ -1125,10 +1116,6 @@ const Qwen3Asr = {
     // 音频文件来源下才是原来的单行「实时结果」。
     this._applyMode();
     if (kind_ !== "video") this._stopSubLoop();
-    if (kind_ === "board") {
-      this._boardRefresh();
-      this._boardLoadDevices();
-    }
   },
 
   /* ------------------------------------------------------------------ *
@@ -2409,105 +2396,17 @@ const Qwen3Asr = {
   },
 
   /* ------------------------------------------------------------------ *
-   * 板载麦克风（设备端 ALSA → 独立采集进程）
+   * ⚠️ **板载麦克风（设备端 ALSA → 独立采集进程）已去掉**
+   *    （2026-11-28 用户要求去掉那个来源）
+   *
+   *    连带删掉的：``_boardRefresh`` / ``_boardRender`` /
+   *    ``_boardLoadDevices`` / ``_boardStart`` / ``_boardStop``，
+   *    以及 ``template.html`` 的「板载麦克风」页签与 ``#asr-panel-board``。
+   *
+   *    ⚠️ **「浏览器麦克风」不受影响** —— 实时识别这条链路（采集 →
+   *       ``/live/start`` → ``/live/chunk``）两者共用 ⇒ 删掉板载麦不
+   *       影响浏览器麦。
    * ------------------------------------------------------------------ */
-  async _boardRefresh() {
-    try {
-      const r = await fetch(API_PREFIX + "/qwen3-asr/live/board/status");
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) return;
-      this._boardState = d;
-      this._boardRender();
-    } catch (e) { /* best-effort */ }
-  },
-
-  _boardRender() {
-    const $ = (id) => document.getElementById(id);
-    const st = this._boardState || {};
-    const running = !!st.running;
-    const startBtn = $("asr-board-start");
-    const stopBtn = $("asr-board-stop");
-    const status = $("asr-board-status");
-    const sel = $("asr-board-device");
-    if (startBtn) startBtn.disabled = running;
-    if (stopBtn) stopBtn.disabled = !running;
-    if (sel) sel.disabled = running;
-    if (status) {
-      if (running) {
-        status.textContent = `采集中（${st.device || ""} · pid ${st.pid || 0}）`;
-      } else if (st.last_exit !== undefined && st.last_exit !== null) {
-        status.textContent = `已停止（退出码 ${st.last_exit}）`;
-      } else {
-        status.textContent = "未开始";
-      }
-    }
-    const hint = $("asr-board-hint");
-    if (hint && !running && st.log) {
-      hint.textContent = `采集日志：${st.log}`;
-    }
-  },
-
-  async _boardLoadDevices() {
-    const $ = (id) => document.getElementById(id);
-    const sel = $("asr-board-device");
-    if (!sel) return;
-    try {
-      const r = await fetch(API_PREFIX + "/qwen3-asr/live/board/devices");
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok || !Array.isArray(d.devices)) return;
-      sel.innerHTML = "";
-      d.devices.forEach((dev) => {
-        const opt = document.createElement("option");
-        opt.value = dev.name;
-        opt.textContent = `${dev.name} — ${dev.description || ""}`;
-        if (dev.default) opt.selected = true;
-        sel.appendChild(opt);
-      });
-    } catch (e) { /* best-effort */ }
-  },
-
-  async _boardStart() {
-    const $ = (id) => document.getElementById(id);
-    const sel = $("asr-board-device");
-    const device = sel ? sel.value : "";
-    const status = $("asr-board-status");
-    if (status) status.textContent = "启动中…";
-    try {
-      const r = await fetch(API_PREFIX + "/qwen3-asr/live/board/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ device: device }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        if (status) status.textContent = "启动失败：" + (d.detail || `HTTP ${r.status}`);
-        return;
-      }
-      this._boardState = d;
-      this._boardRender();
-      // ⚠️⚠️ **板载麦 ⇒ 自动开同传**（真同传，2026-11-26）——
-      // 与浏览器麦同一套逻辑（见 ``_autoStartInterpForMic``）。
-      await this._autoStartInterpForMic();
-    } catch (e) {
-      if (status) status.textContent = "启动失败：" + e;
-    }
-  },
-
-  async _boardStop() {
-    const $ = (id) => document.getElementById(id);
-    const status = $("asr-board-status");
-    try {
-      const r = await fetch(API_PREFIX + "/qwen3-asr/live/board/stop",
-                           { method: "POST" });
-      const d = await r.json().catch(() => ({}));
-      if (status) {
-        status.textContent = r.ok ? "已停止" : ("停止失败：" + (d.detail || r.status));
-      }
-      await this._boardRefresh();
-    } catch (e) {
-      if (status) status.textContent = "停止失败：" + e;
-    }
-  },
 
   /**
    * 诊断钩子：把重采样器暴露给回归脚本。
@@ -2813,7 +2712,7 @@ const Qwen3Asr = {
 
     this._updateHint();
     this._syncSourceUi();
-    this._syncLiveUi();
+    this._syncRecUi();
     // ⚠️⚠️ **识别状态变了 ⇒ 配音导出的按钮也要跟着变**（2026-11-27 用户
     //    要求：两者**互斥**）—— 识别一开始，「生成配音版」就灰；识别一
     //    结束，它又亮回来 ⇒ 快照是唯一的触发点（WS 的 state 帧）。
@@ -2838,18 +2737,23 @@ const Qwen3Asr = {
   },
 
   /**
-   * 实时区块的显隐 —— 由后端的 feature flag 决定。
+   * 「实时识别」那一区的显隐（2026-11-28 重排）。
    *
-   * flag 关掉时后端返回 404，前端**整块隐藏**（B11：旧路径零影响）。
-   * 快照里带 ``live_enabled``，前端不用再单独探测一个端点。
+   * ⚠️ **这一区**不再**整块隐藏** —— 里面有**两行**，按来源二选一：
+   *   * ``#asr-rec-run``（文件 / 视频）⇒ 「开始识别 / 停止」；
+   *   * ``#asr-rec-mic``（浏览器麦）⇒ 采集控件。
+   *
+   * ⚠️ **只有麦克风那一行受 feature flag 门控**（``asr.live.enabled``）——
+   *    文件 / 视频路径**完全不受影响**（旧实现是「整块隐藏」⇒ flag 关掉
+   *    时连文件识别都没有地方放按钮了）。
    */
-  _syncLiveUi() {
-    const box = document.getElementById("asr-live-block");
-    if (!box) return;
+  _syncRecUi() {
     const enabled = !!(this.snapshot && this.snapshot.live_enabled);
-    // flag 关掉 → 整块隐藏；当前来源是文件 / 视频 → 也隐藏（实时区块
-    // 只在选了实时来源时出现）。
-    box.classList.toggle("hidden", !enabled || this._isFileSource());
+    const isFile = this._isFileSource();
+    const runRow = document.getElementById("asr-rec-run");
+    if (runRow) runRow.classList.toggle("hidden", !isFile);
+    const micRow = document.getElementById("asr-rec-mic");
+    if (micRow) micRow.classList.toggle("hidden", isFile);
     const btn = document.getElementById("asr-mic-btn");
     if (btn) {
       btn.disabled = !enabled || this._live.active || this._live.starting;
@@ -2857,23 +2761,36 @@ const Qwen3Asr = {
     }
     const stop = document.getElementById("asr-mic-stop-btn");
     if (stop) stop.disabled = !this._live.active;
-    const boardStart = document.getElementById("asr-board-start");
-    if (boardStart && this._boardState) {
-      boardStart.disabled = !enabled || !!this._boardState.running;
-    }
     // 非安全上下文 → 浏览器不给麦克风接口。提前说清楚，别让用户点了
     // 才发现（点了也只会看到一句没头没尾的「已停止」）。
+    //
+    // ⚠️ **flag 关掉**也要说清楚（2026-11-28）—— 旧实现是「整块隐藏」⇒
+    //    用户点了「浏览器麦克风」看到**什么都没有** ⇒ 不知道是 flag 关了。
+    //
+    // ⚠️ **文案必须每次都重算**（2026-11-28 修）—— 旧写法是
+    //    ``if (off) {...} else if (insecure) {...}`` ⇒ 「flag 开 + 安全
+    //    上下文」这一支**什么都不写** ⇒ 元素里的字停留在**上一轮**的
+    //    「未启用」上（虽然它被藏起来了，但下次 flag 一关就露出错字）。
+    //    ⇒ 三种状态都**明确赋值**，再单独决定显不显示。
     const micHint = document.getElementById("asr-mic-hint");
     if (micHint) {
       const insecure = !window.isSecureContext;
-      micHint.classList.toggle("hidden", !insecure);
-      if (insecure) {
+      const off = !enabled;
+      if (off) {
+        // ⚠️ **不要用 Markdown 的 `**`** —— 这是 HTML ⇒ 星号会**原样显示**
+        //    给用户看（实测截图）。中文里用「」引号。
+        micHint.textContent =
+          "实时识别（浏览器麦克风）当前「未启用」（asr.live.enabled = false）"
+          + "⇒ 文件 / 视频路径不受影响。";
+      } else if (insecure) {
         micHint.textContent =
           "当前地址不是安全上下文（" + location.protocol + "//"
           + location.hostname + "），浏览器不会提供麦克风接口。"
-          + "请改用 https://" + location.hostname + ":8443 访问，"
-          + "或改用「板载麦克风」。";
+          + "请改用 https://" + location.hostname + ":8000 访问。";
+      } else {
+        micHint.textContent = "";
       }
+      micHint.classList.toggle("hidden", !insecure && !off);
     }
   },
 
@@ -2909,6 +2826,31 @@ const Qwen3Asr = {
     // 句子流（原文 + 译文成对）—— 麦克风的句子由**端点检测**给出
     // （文件 / 视频路径的句子由服务端切，见 `_renderLive`）。
     this._sentPaint();
+  },
+
+  /**
+   * 清掉**本地**的实时（麦克风）结果：句子 / 已确认文本 / 未确认尾巴。
+   *
+   * ⚠️⚠️ **为什么需要它**（2026-11-28 用户报：「浏览器麦克风 ⇒『实时结果』
+   * 有输出 ⇒ 点『清空』⇒ **实时翻译的结果没清掉**」）——
+   *
+   * 麦克风的句子住在 ``this._live.segments``（**不是** ``this.rounds``）
+   * ⇒ ``reset()`` 原来只清 ``rounds`` + ``_sentences`` + ``_tr.items``
+   * ⇒ **麦克风的句子根本没被清** ⇒ ``_sentPaint()`` 下一帧就把它**画回
+   * 来** ⇒ 看着像「清空没生效」。
+   *
+   * ⇒ 「清空」= 什么都清掉 ⇒ 实时这一路（原文 + 译文）也要清。
+   */
+  _liveClearLocal() {
+    const L = this._live;
+    if (!L) return;
+    L.segments = [];
+    L.committed = "";
+    L.unfixed = "";
+    // ⚠️ **只清麦克风这个框** —— 文件 / 视频来源的结果**不受影响**
+    // （换来源时也不该把另一条的结果抹掉，见 `_sentClear` 的说明）。
+    this._sentClear(["asr-rt-sentences"]);
+    this._liveRender();
   },
 
   // ------------------------------------------------------------------ //
@@ -3078,7 +3020,7 @@ const Qwen3Asr = {
     // ⇒ 麦克风 ⇒ 字幕由服务端推 ⇒ 前端**不主动要**。
     // ⇒ 语音播报走**同传**（``_autoStartInterpForMic`` 自动开）。
     const src = this._source || "file";
-    if (src === "board" || src === "browser") return;
+    if (src === "browser") return;
     if (!this._tr.enabled) return;
     // ⚠️ **翻译模型没就绪 ⇒ 别要** —— 服务端会回「翻译模型未启用」
     //    （``status=unavailable``）⇒ 白白占队列、还把「失败」计数刷上去。
@@ -4102,23 +4044,10 @@ const Qwen3Asr = {
       const cur = (location.hash || "").replace(/^#/, "");
       if (cur !== "qwen3-asr") {
         if (this._live.active) this._liveAbort();
-        // 板载采集是**设备端进程** —— 离开页面必须把它停掉，
-        // 否则声卡一直被占着。
-        if (this._boardState && this._boardState.running) {
-          this._boardStop();
-        }
       }
     });
     window.addEventListener("pagehide", () => {
       if (this._live.active) this._liveAbort();
-      if (this._boardState && this._boardState.running) {
-        // pagehide 里 fetch 不一定送达 → 用 keepalive 兜底
-        try {
-          fetch(API_PREFIX + "/qwen3-asr/live/board/stop", {
-            method: "POST", keepalive: true,
-          });
-        } catch (e) { /* best-effort */ }
-      }
     });
   },
 
@@ -4147,10 +4076,10 @@ const Qwen3Asr = {
    *   跑 ⇒ 只是没有语音播报。
    */
   async _autoStartInterpForMic() {
-    // ⚠️ **只有麦克风两类**才自动开（文件 / 视频要用户点「开始同传」——
+    // ⚠️ **只有麦克风**才自动开（文件 / 视频要用户点「开始同传」——
     // 那是「按字幕播」的另一种逻辑，见 ``_interpStart``）。
     const src = this._source || "file";
-    if (src !== "board" && src !== "browser") return;
+    if (src !== "browser") return;
     // ⚠️ **已经在跑 ⇒ 不重复开**（否则会清掉已有的同传结果）。
     if (this._interp.running) return;
     try {
@@ -4165,7 +4094,7 @@ const Qwen3Asr = {
     if (L.active || L.starting) return;
     L.starting = true;
     this._liveStatus("正在打开麦克风…");
-    this._syncLiveUi();
+    this._syncRecUi();
     try {
       const r = await fetch(API_PREFIX + "/qwen3-asr/live/start", {
         method: "POST",
@@ -4199,6 +4128,10 @@ const Qwen3Asr = {
       L.unfixed = "";
       L.buf = null;
       L.resampler = null;
+      // ⚠️ **新一轮 ⇒ 「清空闸」复位**（2026-11-28）—— 清空会把
+      //    ``_ignoreRounds`` 置 true（用来丢掉在途的迟到帧）⇒ 新开一轮
+      //    必须把它放回去，否则这一轮的实时帧会被当成「迟到的」丢掉。
+      this._ignoreRounds = false;
       // 新会话 ⇒ 上一轮的译文也清掉（句序号会从头数）
       this._tr.items = [];
       this._trVer++;   // 版本号 +1 ⇒ 缓存失效
@@ -4220,7 +4153,7 @@ const Qwen3Asr = {
       await this._liveAbort("无法开始：" + e);
     } finally {
       L.starting = false;
-      this._syncLiveUi();
+      this._syncRecUi();
     }
   },
 
@@ -4239,8 +4172,7 @@ const Qwen3Asr = {
       throw new Error(
         "当前不是安全上下文（" + location.protocol + "//" + location.host
         + "），浏览器不提供麦克风接口；"
-        + "请改用 https://" + location.hostname + ":8443 访问，"
-        + "或用「板载麦克风」");
+        + "请改用 https://" + location.hostname + ":8000 访问");
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("这个浏览器不支持麦克风采集");
@@ -4642,7 +4574,7 @@ const Qwen3Asr = {
     //    请求被当成「过期」而丢弃，队列排不空（``_liveDrain`` 会白等 10 s）。
     L.gen = (L.gen || 0) + 1;
     L.sending = false;
-    this._syncLiveUi();
+    this._syncRecUi();
   },
 
   /** 立即中止：停设备 + DELETE /live/stop（不产最终文本）。 */
@@ -4673,7 +4605,7 @@ const Qwen3Asr = {
     // 要是这里无条件写「已停止」，用户就只看到「已停止」，完全不知道
     // 出了什么事（实测：非安全上下文时点按钮，状态行只显示「已停止」）。
     this._liveStatus(status || "已停止");
-    this._syncLiveUi();
+    this._syncRecUi();
   },
 
   /* ------------------------------------------------------------------ *
@@ -4980,6 +4912,21 @@ const Qwen3Asr = {
     // 滚」那个 bug 的翻版。
     if (this.snapshot && this.snapshot.busy) this._freezePlayback();
 
+    // ⚠️⚠️ **麦克风的实时会话也要停**（2026-11-28 用户报）——
+    //
+    // 症状：「浏览器麦克风 ⇒『实时结果』有输出 ⇒ 点『清空』⇒ **实时翻译
+    // 的结果没清掉**」（而且**原文**也立刻又长回来了）。
+    //
+    // ⇒ 根因：「清空」原来只清了**本地的显示状态**（``rounds`` /
+    //   ``_sentences`` / ``_tr.items``），**没停实时会话** ⇒ 服务端继续
+    //   识别、**继续把切出来的句子送去翻译** ⇒ 译文又回来（原文也回来）。
+    //
+    // ⇒ 「清空」的语义 = **什么都清掉** ⇒ 麦克风这一路也停。
+    //
+    // ⚠️ **服务端也停**（2026-11-28）—— ``POST /reset`` 现在会一并停掉
+    //   实时会话 ⇒ 谁调它都算清干净（不只前端这一条路）。
+    const liveWasActive = !!(this._live && (this._live.active || this._live.starting));
+
     // ⚠️ **本地先清，不等服务器** —— 点了就该立刻看到「清空了」。
     // ``POST /reset`` 要等在飞的那次 RPC 被打断才返回（实测 ~1 s），
     // 等它才清 → 用户会觉得「点了没反应」。
@@ -4991,6 +4938,11 @@ const Qwen3Asr = {
     this._ignoreRounds = true;
     this._renderRounds();
     this._renderLive("", "");
+    // ⚠️⚠️ **麦克风的本地状态也要清**（2026-11-28）—— 它的句子住在
+    //   ``this._live.segments``（**不是** ``this.rounds``）⇒ 不清的话
+    //   ``_sentPaint()`` 下一帧就把**原文**画回来 ⇒ 译文也跟着回来
+    //   （服务端把同一句又送去翻译了）。
+    this._liveClearLocal();
     // 译文也一起清（服务端 /reset 也会清统计）
     this._tr.items = [];
     this._trLineTr.clear();   // 行级译文（视频来源）也一起清
@@ -5030,11 +4982,20 @@ const Qwen3Asr = {
     //    那 1.3 s 里提示行还挂着「识别完成（…）」⇒ 看着像「没清掉」。
     this._setOutcome("已清空");
 
-    // ⚠️ **两个服务端请求并行发**（2026-11-28）—— 原来串行（等 ASR 回来
+    // ⚠️ **三个服务端请求并行发**（2026-11-28）—— 原来串行（等 ASR 回来
     //    才发 dub）⇒ 1.3 s + 0.08 s；并行 ⇒ max(两者)。
+    //
+    // ⚠️⚠️ **第三个是「停实时会话」**（2026-11-28）—— 麦克风来源下不清它
+    //    ⇒ 服务端继续识别 + 继续送去翻译 ⇒ 「清空」等于没点。
+    //
+    // ⚠️ `_liveAbort` 的**同步部分**（代号 +1 / 复位 sending / 清队列 /
+    //    关麦克风轨道）是在它的第一个 await **之前**跑的 ⇒ 不用等它
+    //    返回，采集就停了 ⇒ 不会有新块再发出去。
     const [asrOk] = await Promise.all([
       this._asrResetServer(),
       this._dubResetServer(),
+      // ⚠️ 「已清空」当状态文案 —— 别写「已停止」（用户点的是清空）。
+      liveWasActive ? this._liveAbort("已清空") : Promise.resolve(),
     ]);
 
     // ⚠️ **再清一次译文** —— 「本地先清」与「服务端 /reset 回来」之间
@@ -5054,6 +5015,11 @@ const Qwen3Asr = {
     // 可能刚好到了一条句子帧（那一句已经在推理）⇒ 不再清一次，页面上
     // 就留下一句「刚清空却还在」的原文。
     this._sentClear();
+    // ⚠️⚠️ **麦克风的实时状态也要再清一次**（2026-11-28）—— 它的句子住在
+    //   ``this._live.segments`` ⇒ 「本地先清」与「服务端 /reset 回来」
+    //   之间可能刚好到了一条**端点帧**（又切出一句）⇒ 不再清一次，原文
+    //   就又长回来了。
+    this._liveClearLocal();
     this._trSyncUi();
     // ⚠️ **再写一遍「已清空」** —— 服务端快照回来时可能又写了别的（麦克风
     //    实时会话在跑 ⇒ 「识别中……」）⇒ **结果消息优先**（失败时提示行
@@ -5475,7 +5441,7 @@ const Qwen3Asr = {
   /** 这一路是「实时流」还是「文件流」？ */
   _interpSource() {
     const src = this._source || "file";
-    if (src === "board" || src === "browser") return "live";
+    if (src === "browser") return "live";
     // ⚠️⚠️ **视频源要单列**（实测 2026-11-23，M31；用户报「含音轨的视频
     // 开始同传后，没有根据目标语音字幕的节奏播放」）：
     //
@@ -6114,7 +6080,7 @@ const Qwen3Asr = {
       const src = this._source || "file";
       let text = "同传把识别结果翻译后从板载扬声器播报。一句话都不会丢（逐句结果见页面底部）。";
       if (this._interp.running) {
-        if (src === "board" || src === "browser") {
+        if (src === "browser") {
           // ⚠️⚠️ **真同传**（2026-11-26）—— 麦克风是「说一句 → 立刻译 →
           // 立刻念」⇒ 说清楚这是**实时**的，别让用户以为在等字幕。
           text = "实时同传：说一句就译一句、译完就念（不等字幕位置）。";
@@ -6727,6 +6693,11 @@ const Qwen3Asr = {
       case "round": {
         // 实时模式的 round 帧带 stream_id → 走实时显示，不进文件模式的列表。
         if (msg.stream_id) {
+          // ⚠️⚠️ **清空之后迟到的实时帧也要丢掉**（2026-11-28）——
+          // 实时帧原来**没有**这道闸（文件模式的轮次帧有，见下）⇒ 清空后
+          // 在途的 round 帧会把 ``L.committed`` / ``L.unfixed`` 写回来 ⇒
+          // 句子（``_sentPaint()`` 画的那份）**立刻又长回来**。
+          if (this._ignoreRounds) break;
           const L = this._live;
           L.committed = msg.committed || "";
           L.unfixed = msg.unfixed || "";
@@ -6797,6 +6768,10 @@ const Qwen3Asr = {
       case "endpoint": {
         // 一句话结束（端点检测命中）→ 拼到已完成的句子里。
         if (!msg.stream_id) break;
+        // ⚠️⚠️ **清空之后迟到的端点帧要丢掉**（2026-11-28）—— 同
+        //    ``round`` 帧那道闸：不然清空后又切出一句 ⇒ 原文（和它的
+        //    译文）**又长回来** ⇒ 「清空」等于没点。
+        if (this._ignoreRounds) break;
         const L = this._live;
         const text = (msg.text || "").trim();
         if (text) L.segments.push(text);
@@ -7769,7 +7744,9 @@ const Qwen3Asr = {
       return;
     }
     const used = this._dubFormatSize(this._dub.totalSize || 0);
-    if (!window.confirm("删掉**全部** " + n + " 个配音产物（共 " + used +
+    // ⚠️ **不要用 Markdown 的 `**`** —— confirm 弹的是**纯文本** ⇒ 星号会
+    //    **原样显示**给用户（2026-11-28 顺手修）。
+    if (!window.confirm("删掉「全部」" + n + " 个配音产物（共 " + used +
                         "）？\n（文件会被真的删除，删了就找不回来了）")) {
       return;
     }

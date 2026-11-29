@@ -11,8 +11,8 @@ Backend layout (per card)::
     ├── manifest.json      # plugin declaration
     ├── api.py             # FastAPI router (mounted at /api/qwen3-asr)
     ├── service.py         # business logic (singleton + WS broadcast)
-    ├── board_mic.py       # 板载麦克风采集子进程管理
     ├── translation.py     # 流式同传的译文（实时路径 + 文件 / 视频路径）
+    ├── dub.py             # 配音导出（产物目录 + 清单 + 删除）
     ├── static/            # template.html + app.js + app.css + wizard.json
     │                      # + capture-worklet.js + preview.mp4
     └── __init__.py        # this file — register_api / register_shutdown
@@ -36,7 +36,7 @@ def register_api(app: FastAPI) -> None:
 
 
 def register_shutdown() -> None:
-    """Release the card's resources: service singleton + 板载采集子进程。
+    """Release the card's resources: service singleton + 翻译 / 配音导出。
 
     Best-effort: each cleanup call is wrapped in try/except so a single
     failure does not break the rest of the shutdown sequence.
@@ -45,7 +45,7 @@ def register_shutdown() -> None:
     import traceback
 
     cleanup_targets = []
-    for subname in ("service", "board_mic", "translation", "dub"):
+    for subname in ("service", "translation", "dub"):
         try:
             cleanup_targets.append(importlib.import_module(
                 "wdnapps_audio_chat.cards.qwen3_asr." + subname))
@@ -62,11 +62,3 @@ def register_shutdown() -> None:
                     LOG.warning("qwen3_asr: %s.%s failed", mod.__name__, attr)
                     LOG.debug("%s", traceback.format_exc())
 
-    # 板载采集子进程由 ``board_mic`` 的模块级单例持有（``atexit`` 只是
-    # 兜底）—— 宿主正常退出时 atexit 会跑，但 SIGTERM 直接杀进程时不会，
-    # 采集进程会变孤儿。显式收一次。
-    try:
-        from wdnapps_audio_chat.cards.qwen3_asr.board_mic import get_board_mic
-        get_board_mic().shutdown()
-    except Exception:
-        LOG.debug("qwen3_asr: board mic shutdown skipped", exc_info=True)

@@ -222,9 +222,28 @@ def part_e() -> None:
           'id="asr-interp-block"' in tpl and
           'asr-interp-block hidden' in tpl)
     # 麦克风来源的同传**没被动过**
+    # ⚠️ **2026-11-28**：板载麦克风那个来源去掉了 ⇒ 判定只剩 browser。
     check("前端：麦克风仍然自动开同传",
           "_autoStartInterpForMic" in js and
-          'if (src !== "board" && src !== "browser") return;' in js)
+          'if (src !== "browser") return;' in js)
+    # ⚠️ **板载麦克风的来源整体已去掉**（2026-11-28 用户要求）⇒
+    #    前端不再有 board 分支、后端不再有 /live/board/* 端点。
+    check("前端：不再有板载麦克风的分支",
+          "asr-board" not in js and "_boardState" not in js,
+          "前端还有板载残留")
+    check("模板：不再有板载麦克风的页签 / 面板",
+          'data-source="board"' not in tpl and
+          'id="asr-panel-board"' not in tpl,
+          "模板还有板载残留")
+    # ⚠️ **判据要看「路由注册」，不是看字符串** —— api.py 的**注释**里
+    #    还会提到那组端点（说明「它们被删了」）⇒ 查裸字符串会误判。
+    check("后端：不再有 /live/board/* **端点**",
+          '@router.get("/live/board/' not in api_py
+          and '@router.post("/live/board/' not in api_py,
+          "api.py 还有板载端点")
+    check("后端：板载采集模块（board_mic.py）已删",
+          not (card / "board_mic.py").exists(),
+          "board_mic.py 还在")
 
 
 # --------------------------------------------------------------------------- #

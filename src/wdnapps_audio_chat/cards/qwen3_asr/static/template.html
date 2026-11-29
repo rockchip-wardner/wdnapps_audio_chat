@@ -27,23 +27,34 @@
           -->
           <div class="imb-card-body">
             <!--
-              输入来源：四种（音频文件 / 含音轨的视频 / 板载麦克风 / 浏览器麦克风）。
+              输入来源：三种（音频文件 / 含音轨的视频 / 浏览器麦克风）。
               「音频文件」与「含音轨的视频」共用同一套控件 —— 区别只在
               接受的文件类型（视频取它的音轨）。
             -->
             <section class="asr-block">
               <header class="asr-block-head">
                 <h4>输入来源</h4>
-                <span class="asr-block-hint">音频文件、含音轨的视频、板载麦克风、浏览器麦克风，四选一</span>
+                <span class="asr-block-hint">音频文件、含音轨的视频、浏览器麦克风，三选一</span>
               </header>
 
+              <!--
+                ⚠️ **「板载麦克风」这个来源已去掉**（2026-11-28 用户要求）——
+                原来有四个页签（音频文件 / 含音轨的视频 / 板载麦克风 /
+                浏览器麦克风），现在**只剩三个**。
+
+                ⇒ 连带清掉的：``#asr-panel-board`` 那个面板、
+                ``app.js`` 里全部 ``board`` 分支、``api.py`` 的
+                ``/live/board/*`` 四个端点、``board_mic.py`` 整个模块、
+                以及 manifest 里 ``demo_guard`` 的 ``/live/board/stop``。
+
+                ⚠️ **「浏览器麦克风」留着** —— 实时识别这条链路（ALSA 采集
+                → ``/live/start``）跟板载麦**共用**，去掉板载麦不影响它。
+              -->
               <div class="asr-source-tabs" id="asr-source-tabs" role="tablist">
                 <button type="button" class="asr-source-tab is-active" data-source="file"
                         role="tab" aria-selected="true">音频文件</button>
                 <button type="button" class="asr-source-tab" data-source="video"
                         role="tab" aria-selected="false">含音轨的视频</button>
-                <button type="button" class="asr-source-tab" data-source="board"
-                        role="tab" aria-selected="false">板载麦克风</button>
                 <button type="button" class="asr-source-tab" data-source="browser"
                         role="tab" aria-selected="false">浏览器麦克风</button>
               </div>
@@ -146,56 +157,75 @@
                 <div class="asr-hint" id="asr-audio-hint"></div>
               </div>
 
-              <!--
-                ③ 板载麦克风 + ④ 浏览器麦克风。
-                这一整块由 feature flag ``asr.live.enabled`` 门控 ——
-                关掉时整块隐藏，文件 / 视频路径不受影响。
-              -->
-              <section class="asr-block asr-live-block hidden" id="asr-live-block">
-                <header class="asr-block-head">
-                  <h4>实时识别</h4>
-                  <span class="asr-block-hint">对着麦克风说话，识别结果实时刷新（显示在页面底部的「实时结果」框里）；停一段后会自动分成一句一句。</span>
-                </header>
+            </section>
 
-                <!-- ③ 板载麦克风（设备端 ALSA，独立进程采集） -->
-                <div class="asr-source-panel hidden" id="asr-panel-board">
-                  <div class="asr-source-row">
-                    <label class="asr-file-label" for="asr-board-device">采集设备</label>
-                    <select id="asr-board-device" class="tts-select"></select>
-                    <button type="button" class="vd-btn vd-btn-primary" id="asr-board-start">开始采集</button>
-                    <button type="button" class="vd-btn" id="asr-board-stop" disabled>停止</button>
-                    <span class="asr-live-status" id="asr-board-status">未开始</span>
-                  </div>
-                  <div class="asr-hint" id="asr-board-hint">
-                    板载麦克风由设备端独立进程采集（占用声卡，别的程序不能再用）。
-                  </div>
-                </div>
+            <!--
+              ==========================================================
+              ② 实时识别（2026-11-28 用户要求：**另开一个区**放识别控制）
+              ==========================================================
 
-                <!-- ④ 浏览器麦克风 -->
-                <div class="asr-source-panel hidden" id="asr-panel-browser">
-                  <div class="asr-source-row">
-                    <button type="button" class="vd-btn vd-btn-primary" id="asr-mic-btn">开始实时识别</button>
-                    <button type="button" class="vd-btn" id="asr-mic-stop-btn" disabled>中止</button>
-                    <div class="asr-meter" title="麦克风音量">
-                      <div class="asr-meter-fill" id="asr-meter-fill"></div>
-                    </div>
-                    <span class="asr-live-status" id="asr-live-status">未开始</span>
+              用户原话：「放在『实时翻译』中的『开始识别』『停止』按钮，是否
+              另开一个『实时识别』的卡槽区去放置，更合理？同时综合考虑
+              『浏览器麦克风』中『实时识别』部分也是单独放」。
+
+              ⇒ **原来这两样东西是散的**：
+              * 「开始识别 / 停止」夹在**「实时翻译」**那一行里 ⇒ 按钮管的是
+                **识别**，却挂在**翻译**名下 ⇒ 用户找「怎么开始」先撞上翻译；
+              * 「浏览器麦克风」的采集控件在**「输入来源」**里面 ⇒ 它也是
+                识别的一部分，却跟「选哪个源」混在一起。
+
+              ⇒ 现在**「实时识别」是一个独立的区**（本页第 ② 块），里面装
+              **所有「把识别跑起来」的东西**：
+
+              * **文件 / 视频来源** ⇒ 「开始识别 / 停止」（从「实时翻译」搬来）；
+              * **浏览器麦克风来源** ⇒ 采集控件（从「输入来源」搬来）。
+
+              ⚠️ **两行互斥显示**（按当前来源）—— 麦克风来源有自己的
+              「开始实时识别 / 中止」，文件 / 视频来源的「开始识别 / 停止」
+              对它没有意义（`_syncStartBtn` 对非文件来源是禁用的）。
+
+              ⚠️ **这一块**不再**整块隐藏** —— 麦克风那一行才受 feature flag
+              ``asr.live.enabled`` 门控（关掉 ⇒ 麦克风按钮灰着 + 提示说明）；
+              文件 / 视频的识别**完全不受影响**。
+            -->
+            <section class="asr-block asr-rec-block" id="asr-rec-block">
+              <header class="asr-block-head">
+                <h4>实时识别</h4>
+                <span class="asr-block-hint">选好来源后在这里把识别跑起来；结果实时刷新到页面底部的「实时结果」框里。</span>
+              </header>
+
+              <!-- ① 文件 / 视频来源：开始识别 / 停止 -->
+              <div class="asr-rec-row" id="asr-rec-run">
+                <span class="asr-btn-group">
+                  <button type="button" class="vd-btn vd-btn-primary" id="asr-start-btn" disabled>开始识别</button>
+                  <button type="button" class="vd-btn" id="asr-stop-btn" disabled>停止</button>
+                </span>
+              </div>
+
+              <!-- ② 浏览器麦克风来源：采集控件 -->
+              <div class="asr-rec-row hidden" id="asr-rec-mic">
+                <div class="asr-source-row">
+                  <button type="button" class="vd-btn vd-btn-primary" id="asr-mic-btn">开始实时识别</button>
+                  <button type="button" class="vd-btn" id="asr-mic-stop-btn" disabled>中止</button>
+                  <div class="asr-meter" title="麦克风音量">
+                    <div class="asr-meter-fill" id="asr-meter-fill"></div>
                   </div>
-                  <!--
-                    非安全上下文（http:// + 局域网 IP）时浏览器**根本不提供**
-                    navigator.mediaDevices —— 点「开始实时识别」会静默失败。
-                    所以这里提前把原因和出路说清楚（前端按
-                    window.isSecureContext 动态填）。
-                  -->
-                  <div class="asr-hint hidden" id="asr-mic-hint"></div>
+                  <span class="asr-live-status" id="asr-live-status">未开始</span>
                 </div>
+                <!--
+                  非安全上下文（http:// + 局域网 IP）时浏览器**根本不提供**
+                  navigator.mediaDevices —— 点「开始实时识别」会静默失败。
+                  所以这里提前把原因和出路说清楚（前端按
+                  window.isSecureContext 动态填）。
+                -->
+                <div class="asr-hint hidden" id="asr-mic-hint"></div>
 
                 <!--
                   ⚠️ 这里只剩两个「镜像」span（回归脚本从
                   ``#asr-rt-committed`` 读文本）⇒ **整块由 CSS 藏起来**。
 
                   句子流（麦克风来源）在 **2026-11-25** 搬到了页面底部的
-                  「实时结果」框里（``#asr-rt-sentences``）⇒ 四种来源的
+                  「实时结果」框里（``#asr-rt-sentences``）⇒ 三种来源的
                   **实时翻译结果**从同一个地方看。
                 -->
                 <div class="asr-live hidden" id="asr-rt-text">
@@ -204,7 +234,7 @@
                 </div>
 
                 <div class="asr-live-gap hidden" id="asr-live-gap">⚠ 有音频丢失，识别结果可能有缺口</div>
-              </section>
+              </div>
             </section>
 
             <!--
@@ -233,36 +263,21 @@
                 <button type="button" class="vd-btn" id="asr-tr-model-btn">启用翻译模型</button>
                 <span class="asr-live-status" id="asr-tr-status">翻译未启用</span>
                 <!--
-                  识别控制（开始识别 / 停止）搬到这里（2026-11-27 用户要求）
-                  ==========================================================
-                  原来它们在**页面最底下**（结果框正上方那一行）⇒ 与「配音导出」
-                  里「生成配音版 / 停止」那种「控件行里并排」的样式对不上 ——
-                  一眼看过去，同一张卡上两套按钮的位置完全不一样。
+                  ⚠️ **「开始识别 / 停止」不在这里了**（2026-11-28 用户要求）——
+                  它们原来夹在这一行里（2026-11-27 为了和「配音导出」那行对齐
+                  才搬过来的）⇒ 但按钮管的是**识别**，却挂在**翻译**名下 ⇒
+                  用户想「怎么开始」先撞上翻译。
 
-                  ⇒ 现在这两个按钮与「显示语言」「实时翻译」开关**并排**在这行，
-                    中间一条竖线把「翻译这一组」和「识别这一组」分开。
+                  ⇒ 现在它们在**上面那个独立的「实时识别」区**
+                    （``#asr-rec-block`` → ``#asr-rec-run``）。
 
-                  ⚠️ **顺序 = 开始识别 → 停止**（2026-11-27 用户要求）——
-                    「开始」在最前（它是这一行的主操作，``vd-btn-primary``）。
-
-                  ⚠️ **「清空」不在这儿了**（2026-11-27 用户要求）—— 原来
-                    「实时翻译」和「配音导出」**各有一个**「清空」⇒ 两个按钮
-                    各清一半 ⇒ 用户得先想「我要清的是哪个」⇒ **统一成一个**，
-                    挪到**「显示模式」下拉的正右边**（那个下拉当前显示的就是
-                    「实时结果」）⇒ **一个按钮清所有结果**。
-
-                  ⚠️ 按钮**包在一个组里**（``.asr-tr-run``）—— 屏幕窄的时候
-                    整组一起换行。
+                  ⚠️ **「清空」也不在这儿**（2026-11-27 用户要求）—— 统一成
+                    一个，挪到**「显示模式」下拉的正右边**。
 
                   ⚠️ **JS 零改动** —— 前端一直按 **id** 取元素
-                    （``#asr-start-btn`` / ``#asr-stop-btn``）⇒ 搬 DOM / 改
-                    顺序都不影响逻辑。
+                    （``#asr-start-btn`` / ``#asr-stop-btn``）⇒ 搬 DOM 不影响
+                    逻辑（别的回归脚本也按 id 点它）。
                 -->
-                <span class="asr-tr-run">
-                  <span class="asr-tr-sep" aria-hidden="true"></span>
-                  <button class="vd-btn vd-btn-primary" id="asr-start-btn" disabled>开始识别</button>
-                  <button class="vd-btn" id="asr-stop-btn" disabled>停止</button>
-                </span>
               </div>
               <!--
                 ⚠️ **说明必须紧贴自己解释的那一行**（2026-11-27 用户要求）——
@@ -291,9 +306,10 @@
               ======================
               ASR 卡里的一个**模式**（与「实时翻译」并列）⇒ 切句 → 翻译 → 播报。
 
-              ⚠️ **2026-11-26 起只对「麦克风」两种来源开放**
-              （板载麦克风 / 浏览器麦克风）⇒ 文件类来源（音频文件 /
-              含音轨的视频）**不再同传**，改成下面的「配音导出」。
+              ⚠️ **2026-11-26 起只对「麦克风」来源开放**
+              （浏览器麦克风；板载麦克风那个来源 2026-11-28 已去掉）
+              ⇒ 文件类来源（音频文件 / 含音轨的视频）**不再同传**，
+              改成下面的「配音导出」。
 
               理由：同传是「边识别边念」—— 它跟**播放头**绑死，适合麦克风
               这种**没有文件**的实时场景；文件类来源要的是**处理好的成品**
@@ -302,7 +318,7 @@
               * 切句档位：**稳**（实时流用 endpoint 静音 1200 ms；文件流用标点）
                 / **快**（实时流用稳定前缀；文件流用更短的强制切句）。
               * 播放时机：**不等播放** / **跟播放**（只有文件 / 视频源有播放头
-                ⇒ 板载麦 / 浏览器麦这两项自动置灰）。
+                ⇒ 浏览器麦那一项自动置灰）。
 
               ⚠️ 板端**没有 emoji / 符号字体** ⇒ 图标一律用内联 SVG，
               文字只用普通汉字。
@@ -570,7 +586,7 @@
               -->
               <div class="asr-sentences hidden" id="asr-sentences"></div>
               <!--
-                句子流（**麦克风**来源，板载麦 / 浏览器麦）—— 同样是
+                句子流（**麦克风**来源，浏览器麦）—— 同样是
                 **原文 + 译文成对**。
 
                 ⚠️ **2026-11-25 搬到页面底部** —— 原来它在上面的「实时识别」
@@ -640,10 +656,24 @@
             <div class="asr-rounds hidden" id="asr-rounds"></div>
 
             <div class="page-placeholder imb-empty" id="asr-empty">
-              <div class="page-placeholder-icon" aria-hidden="true">🎙️</div>
+              <!--
+                ⚠️ **原来这里是 emoji「🎙️」** ⇒ 板端**没有 emoji 字体**
+                ⇒ 渲染成豆腐块 □（2026-11-28 实测截图确认）⇒ 按 AGENTS.md
+                的规矩改成**内联 SVG**（``1em`` ⇒ 跟着
+                ``.page-placeholder-icon`` 的 ``font-size`` 缩放）。
+              -->
+              <div class="page-placeholder-icon" aria-hidden="true">
+                <svg width="1em" height="1em" viewBox="0 0 24 24" fill="none"
+                     stroke="currentColor" stroke-width="1.6"
+                     stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+                  <path d="M5 11a7 7 0 0 0 14 0"></path>
+                  <path d="M12 18v4"></path>
+                </svg>
+              </div>
               <div class="page-placeholder-title">还没有识别结果</div>
               <div class="page-placeholder-text">
-                选一种输入来源开始识别：音频文件、含音轨的视频、板载麦克风或浏览器麦克风。
+                选一种输入来源开始识别：音频文件、含音轨的视频或浏览器麦克风。
                 已确认的文本会实时出现，未确认的尾巴用蓝色标出。
               </div>
             </div>

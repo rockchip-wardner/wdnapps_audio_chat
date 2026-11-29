@@ -3031,6 +3031,184 @@ overflow-y: auto;
 
 ---
 
+## ⚠️⚠️「实时识别」**独立成区**（2026-11-28 用户要求：另开一个卡槽区）
+
+用户原话：「放在『实时翻译』中的『开始识别』『停止』按钮，是否另开一个
+『实时识别』的卡槽区去放置，更合理？同时综合考虑『浏览器麦克风』中
+『实时识别』部分也是单独放」。
+
+### 为什么要改（原来的布局两处「名不副实」）
+
+| 控件 | 原来住在哪 | 为什么别扭 |
+|---|---|---|
+| 「开始识别 / 停止」 | **「实时翻译」那一行**（`.asr-tr-head` 里） | 按钮管的是**识别**，却挂在**翻译**名下 ⇒ 用户想「怎么开始」先撞上翻译 |
+| 浏览器麦采集控件 | **「输入来源」**里的 `#asr-panel-browser` | 它也是**识别**的一部分，却跟「选哪个源」混在一起 |
+
+⇒ 现在「实时识别」是**顶层独立区** `#asr-rec-block`，装**所有「把识别跑
+起来」的东西**，位置在「输入来源」之后、「实时翻译」之前。
+
+### 新的 DOM 契约
+
+```
+#asr-rec-block            （顶层 section，asr-block asr-rec-block）
+├─ #asr-rec-run           文件 / 视频来源：#asr-start-btn + #asr-stop-btn
+│                          （包在 .asr-btn-group 里 ⇒ 窄屏整组换行）
+└─ #asr-rec-mic           浏览器麦来源：#asr-mic-btn / #asr-mic-stop-btn /
+                           #asr-meter-fill / #asr-live-status / #asr-mic-hint
+```
+
+### ⚠️ 三条硬约束
+
+1. **两行按来源互斥** —— `#asr-rec-run` 与 `#asr-rec-mic` **永远只显示一行**
+   （`_syncRecUi()` 管）。文件 / 视频来源显示「开始识别 / 停止」；浏览器麦
+   来源显示采集控件（「开始识别 / 停止」对麦克风没有意义 ⇒ `_syncStartBtn`
+   本来就对非文件来源禁用）。
+2. **这一区不再整块隐藏** —— 旧实现是「flag 关 ⇒ 整个 live 块藏起来」⇒
+   **flag 关掉时连文件识别的按钮都没地方放**。现在只有**麦克风那一行**受
+   `asr.live.enabled` 门控；文件 / 视频路径**完全不受影响**。
+3. **提示文案每次都重算** —— `#asr-mic-hint` 有三态（flag 关 / 非安全上下文
+   / 正常），⚠️ **不能写成 `if (off) … else if (insecure) …`** ⇒ 第三种
+   情况**什么都不写** ⇒ 元素里残留**上一轮**的旧字（下次 flag 一关就露出
+   错字）⇒ 三态都**明确赋值**，再单独 `classList.toggle("hidden", …)`。
+
+### 状态徽标 + 语种**留在页面底部**
+
+状态组（`#asr-state-badge` / `#asr-language`）**挨着结果框**（用户明确要求
+过）⇒ **不要**因为这次重排把它挪进「实时识别」区。页头 `#asr-status-line`
+（「空闲 / 识别中 · 第 N 轮」）也**留在页头**。
+
+### 顺带修的
+
+* **死 CSS 清掉**：`.asr-live-block` → `.asr-rec-block`、`.asr-live-row` →
+  `.asr-rec-row`；`.asr-tr-run` / `.asr-tr-sep` **没人引用了**（那两个规则是
+  给「实时翻译」那一行里的识别按钮写的，搬走后就没人用）⇒ 删掉。
+* **空态图标**：原来用 emoji `🎙️` ⇒ 板端**没有 emoji 字体** ⇒ 渲染成豆腐块
+  □ ⇒ 按 AGENTS.md 的规矩改成**内联 SVG**（`1em` ⇒ 跟着
+  `.page-placeholder-icon` 的 `font-size` 缩放）。
+* **非安全上下文的提示**里的 `:8443` → `:8000`（8443 的 TLS 中继已退役）。
+
+### 回归
+
+* 插件 `verify_dub_ui.py` **B5 段**（整段重写）—— 「两个按钮都在『实时识别』
+  区里」+「在『实时识别』区的『开始识别 / 停止』那一行里」+「**不在**『实时
+  翻译』块里」+「采集控件在『实时识别』区里」+「采集控件**不在**『输入来源』
+  区里」+「『实时识别』区在『实时翻译』区**上面**」（93 → **98** 条，全绿）；
+* 宿主 `verify_asr_wizard.py` —— V5 改成「麦克风那一行可见 + 文件那一行藏
+  着」；U2 / U3 断言两行互斥 + 「实时识别」区**本身**一直可见；
+* 宿主 `verify_asr_file_translate_ui.py` —— 翻译块**不在**「实时识别」区里。
+
+⚠️ **宿主那两个脚本有个「实时翻译」互相污染的坑**（2026-11-28 实测踩到）——
+`/translate/settings` 改的是**服务端的运行时状态**（**不落 config.jsonc**）⇒
+开了不关就会泄漏给后面跑的脚本 ⇒ 字幕类断言（U14 / U15 / U18）会**假失败**
+（画面字幕是「原文 + 译文成对」⇒ 中文词当然不在纯英文的最终文本里）。
+⇒ 两个脚本都加了「记下原值 ⇒ 跑完还原」。细节见**宿主仓** AGENTS.md。
+
+---
+
+## ⚠️⚠️⚠️ 「清空」在**麦克风**来源下要**真清干净**（2026-11-28 用户报）
+
+用户原话：「选『浏览器麦克风』，然后『实时结果』有结果输出，但是点击
+『清空』之后，**实时翻译的结果并未清空**」。
+
+### 根因（三处，缺一不可）
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 1 | `reset()` 只清**本地的显示状态**（`rounds` / `_sentences` / `_tr.items`），**没停实时会话** | 服务端继续识别、**继续把切出来的句子送去翻译** ⇒ **译文又回来** |
+| 2 | 麦克风的句子住在 **`this._live.segments`**（**不是** `this.rounds`）⇒ 根本没被清 | `_sentPaint()` 下一帧就把**原文**画回来 |
+| 3 | WS 的**实时帧**（带 `stream_id` 的 `round` 帧、`endpoint` 帧）**没有** `_ignoreRounds` 那道闸（文件模式的轮次帧有） | 清空后**在途**的实时帧又把 `L.committed` / `L.segments` 写回来 |
+
+⇒ 三条合起来 ⇒ 用户点「清空」⇒ **什么都没清掉**。
+
+### 修法
+
+| 层 | 改了什么 |
+|---|---|
+| `static/app.js` | 新增 `_liveClearLocal()`：清 `L.segments` / `L.committed` / `L.unfixed` + 重画句子流 |
+| `static/app.js` | `reset()`：**本地先清**时也调 `_liveClearLocal()`；**服务端回来后再清一次**（防在途帧） |
+| `static/app.js` | `reset()`：有活动的实时会话 ⇒ **一并 `_liveAbort("已清空")`**（停采集 + `DELETE /live/stop`），与两个 reset 请求**并行** |
+| `static/app.js` | WS 的 `round`（带 `stream_id`）帧 + `endpoint` 帧 ⇒ 加 `_ignoreRounds` 这道闸 |
+| `static/app.js` | `_liveStart()` ⇒ `this._ignoreRounds = false`（新一轮 ⇒ 闸复位，否则新帧被当成「迟到的」丢掉） |
+| `api.py` | `POST /reset` ⇒ **一并停掉实时会话**（`await get_live_asr_service().stop_all()`）⇒ 谁调它都算清干净 |
+
+⚠️ **`POST /reset` 改成 `async`** —— 停实时会话要 `await`（`session.stop()`
+要 await worker 协程）⇒ 端点必须 async。
+
+⚠️ **但停 worker 那 1.25 s 的阻塞不能占着事件循环** ⇒ `svc.reset()` 丢
+`run_in_threadpool` 里跑（**效果跟原来那个同步端点一样** —— FastAPI 的
+同步端点本来就在线程池里跑）。
+
+⚠️ **顺序：先停实时会话，再 `svc.reset()`** —— 实时会话停下来才不会继续往
+翻译队列里塞新句子 ⇒ 后面的 `_clear_translation()` 才清得干净。
+
+### 回归
+
+宿主 `verify_asr_wizard.py` 新增 **V11**（8 条断言）—— 麦克风 ⇒ 点「清空」
+⇒ ① 句子流空了 ② 译文没了 ③ 镜像 span 空了 ④ `_live.segments` 也清了
+⑤ **实时会话真的停了** ⑥ 提示行 =「已清空」⑦ 翻译状态行不再挂「已译 N 句」
+⑧ **等 10 s 之后结果没有又长回来**。
+
+实测（假麦克风，35 s）：清空前 1 句原文 + 1 条译文 ⇒ 清空后**全空**、
+`liveActive=false` ⇒ **25 s 后仍然全空** ⇒ 再开一轮**又正常出结果**
+（清空闸复位了）。
+
+---
+
+## ⚠️⚠️ 「板载麦克风」这个来源**整个去掉**（2026-11-28 用户要求）
+
+用户原话：「『流式语音识别』中去除『板载麦克风』的选项」。
+
+⇒ **来源从四个变成三个**：音频文件 / 含音轨的视频 / **浏览器麦克风**。
+
+### 连带清掉的（不留死代码）
+
+| 层 | 删了什么 |
+|---|---|
+| `static/template.html` | 「板载麦克风」页签 + `#asr-panel-board` 整块面板（采集设备下拉 / 开始采集 / 停止 / 状态 / 提示） |
+| `static/app.js` | `_boardRefresh` / `_boardRender` / `_boardLoadDevices` / `_boardStart` / `_boardStop` 五个方法 + `_boardState` + 两个事件绑定 + `_switchSource` 里的 board 分支 + 「离开页面停板载采集」那段 + 四个 `src === "board"` 判定 |
+| `api.py` | `/live/board/{devices,start,stop,status}` **四个端点** + `_close_board_live_sessions()` + `board_mic` 的 import |
+| `board_mic.py` | **整个模块**（344 行，板载采集子进程管理）—— 删文件 |
+| `manifest.json` | `demo_guard.stop_endpoints` / `stop_sync_endpoints` 里的 `POST /live/board/stop` |
+| `__init__.py` | 关停钩子里对 `board_mic` 的显式 shutdown + 预热列表里的 `"board_mic"` |
+
+⚠️ **为什么连后端一起删** —— 那四个端点**只**服务于页面上的那个页签 ⇒
+留着就是**没人调的死代码**；而且那个 start 端点能起一个**独占声卡**的采集
+进程 ⇒ 页面已经不提供入口了，还留着一个能占声卡的入口是隐患。
+
+⚠️ **「浏览器麦克风」不受影响** —— 实时识别这条链路（采集 → `/live/start`
+→ `/live/chunk` → `/live/finish`）板载麦和浏览器麦**共用** ⇒ 删掉板载麦
+不影响浏览器麦。
+
+### ⚠️ `/live/start` 的 `source` **仍然接受** `"board"`
+
+⚠️ **别顺手把它改成只认 `"browser"`** —— 宿主那个**独立采集工具**
+（`wdnwebui` 的 `tools/asr_mic_agent.py`）还按 `source: "board"` 上报，
+它走的是 `/live/start` → `/live/chunk` → `/live/finish`，**不碰**已删的
+那四个端点 ⇒ 那个工具仍然可用（宿主仓 `verify_asr_wizard.py` 的 V4 用例
+还在跑它）。
+
+⇒ **区分开两件事**：**卡片 UI** 不再有板载麦（本次删的）；**采集协议**的
+`source=board` 仍然认（给宿主那个独立工具留的）。
+
+### 顺带修的
+
+* 非安全上下文的提示原来建议「或用『板载麦克风』」⇒ 板载麦没了 ⇒ 改成
+  只说「请改用 https://\<host\>:8000 访问」（8443 那个 TLS 中继早就退役了）。
+
+### 回归
+
+* 插件 `verify_dub_ui.py` —— 「没有『板载麦克风』页签」+「没有板载面板」+
+  「来源页签只剩三个」三条断言钉住；
+* 插件 `verify_dub_export.py --no-npu` —— 「前端不再有板载分支」+「模板不再
+  有板载页签 / 面板」+「后端不再有 `/live/board/*` **端点**」+「`board_mic.py`
+  已删」四条断言。
+
+⚠️ **判据要看「路由注册」，不是看裸字符串** —— `api.py` 的**注释**里还会提到
+那组端点（说明「它们被删了」）⇒ 查 `"/live/board/" not in api_py` 会**误判**
+⇒ 要查 `'@router.get("/live/board/' not in api_py`。
+
+---
+
 ## ⚠️⚠️ 配音产物：**落工程目录** + **清单常驻** + **可删 / 一键清空**（2026-11-28 用户三条要求）
 
 用户原话（三条一起提的）：
@@ -3189,3 +3367,31 @@ overflow-y: auto;
   「落在产物目录」；
 * 宿主 `scripts/verify_asr_file_translate_ui.py`（39）—— 原有「实时结果
   限高 + 框内滚动」断言仍绿。
+
+⚠️ **`verify_dub_artifacts_ui.py` 有「运行顺序」依赖**（2026-11-28 实测）——
+它自己**造两个产物**再断言「删除一个 ⇒ 剩 1 个」⇒ **不清理上一次的残留**
+⇒ 目录里已经有产物时（`verify_dub_ui.py` 跑完会留下一个导出件）⇒ 那两条
+计数断言**假失败**（实测 32/34）。
+
+⇒ **跑它之前先把产物目录清空**（`POST /api/qwen3-asr/dub/files/clear`，
+或直接删 `app/uploads/qwen3_asr/dub/` 下的产物文件）。它**自己结尾**会
+「全部清除」⇒ 跑完之后目录是干净的。
+
+---
+---
+
+## ⚠️ 回归脚本的**跨脚本污染**（2026-11-28 实测踩到，三处）
+
+ASR 卡的几个回归脚本**共享服务端状态** ⇒ 跑一个会**影响**下一个 ⇒ 回归
+结果**依赖运行顺序**。已修的三处：
+
+| 污染源 | 症状 | 修法 |
+|---|---|---|
+| `/translate/settings`（**运行时**状态，**不落 config.jsonc**） | 开着实时翻译时，画面字幕是「原文 + 译文成对」⇒ U14 / U15「字幕里的每个词都在最终文本里」**假失败** | `verify_asr_file_translate_ui.py` 记下原值 ⇒ `finally` 还原；宿主 `verify_asr_wizard.py` 开跑前**强制关掉** ⇒ `atexit` 还原 |
+| 服务端**记住**「上次识别」的**源路径** | 那个路径若在 `/userdata` 之外 ⇒ 页面请求 `/media` **回 400** ⇒ 控制台 error ⇒「页面没有 JS 报错」**假失败** | `verify_dub_ui.py` 开跑前 `POST /api/qwen3-asr/reset` |
+| 产物目录里的**残留产物** | `verify_dub_artifacts_ui.py` 断言「删除一个 ⇒ 剩 1 个」⇒ 目录里本来就有产物时**假失败** | 跑它之前先清空产物目录（它自己结尾会「全部清除」） |
+
+⚠️ **宿主那边还有三个脚本会把实时翻译打开且不还原**：
+`verify_asr_video_dual_subtitle.py` / `verify_asr_translate_toggle.py` /
+`verify_asr_seek_translate.py` / `verify_asr_file_translation_e2e.py`
+⇒ 跑完**顺手把开关关掉**。

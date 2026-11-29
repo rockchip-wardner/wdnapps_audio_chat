@@ -27,15 +27,16 @@
 * ``POST   /api/qwen3-asr/live/finish``  — 收尾，返回最终文本。
 * ``DELETE /api/qwen3-asr/live/stop``    — 立即中止。
 
-板载麦克风（设备端 ALSA 采集）端点：
+⚠️ **原来还有一组「板载麦克风」端点**（``/live/board/{devices,start,stop,
+status}``）—— 2026-11-28 用户要求去掉那个来源 ⇒ **四个端点连同
+``board_mic.py`` 整个模块一起删了**。
 
-* ``GET    /api/qwen3-asr/live/board/devices`` — 可用采集设备列表。
-* ``POST   /api/qwen3-asr/live/board/start``   — 起采集进程。
-* ``POST   /api/qwen3-asr/live/board/stop``    — 停采集进程。
-* ``GET    /api/qwen3-asr/live/board/status``  — 采集进程状态。
+⇒ 实时采集现在**只有「浏览器麦克风」**一条路（走 ``/live/start`` →
+``/live/chunk`` → ``/live/finish``）。
 
-这四个端点由 **feature flag** ``asr.live.enabled`` 门控 —— 关掉时一律
-**404**，前端隐藏实时区块，**文件 / 视频路径完全不受影响**。
+⚠️ ``/live/start`` 的 ``source`` 字段**仍然接受** ``"board"`` ——
+宿主那个独立采集工具（``tools/asr_mic_agent.py``）还按这个值上报，
+它不依赖上面那组已删的端点。
 
 实时翻译（流式同传，实时路径 + 文件 / 视频路径）端点：
 
@@ -76,10 +77,8 @@ from fastapi import (APIRouter, Body, File, Form, Header, HTTPException,
                      Query, Request, UploadFile, WebSocket, WebSocketDisconnect)
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from wdnapps_audio_chat.cards.qwen3_asr.board_mic import (DEFAULT_DEVICE,
-                                                          BoardMicError,
-                                                          get_board_mic)
 from wdnapps_audio_chat.cards.qwen3_asr.service import (_LIVE_ENDPOINT_CONFIG,
                                                         _LIVE_SESSION_TTL_SEC,
                                                         _LOOKBACK_SEC,
@@ -464,18 +463,32 @@ def post_asr_stop(
 
 
 @router.post("/reset")
-def post_asr_reset() -> dict:
+async def post_asr_reset() -> dict:
     """清空本轮结果。
 
-    ⚠️⚠️ **同步端点**（2026-11-28 改）—— 理由同 ``post_asr_stop``：
-    「识别**正在跑**的时候点清空」⇒ 服务端要真去停 worker ⇒ 那 1.25 s 的
-    阻塞**不能**占着事件循环（否则整个 Web 服务被冻 1.3 s）。
+    ⚠️⚠️ **实时（麦克风）会话也要停**（2026-11-28 用户报）——
+    「浏览器麦克风 ⇒ 实时结果有输出 ⇒ 点『清空』⇒ **实时翻译的结果没清掉**」。
 
-    ⚠️ **空闲时这里已经很快了**（2026-11-28）—— ``svc.reset()`` 只在**真有
-    识别在跑**时才去 ``session.stop()`` ⇒ 空闲时端点 ~20 ms。
+    ⇒ 根因：``svc.reset()`` 只处理**文件 / 视频**那一轮（``self._session``），
+    **完全不碰实时会话**（``_LiveAsrManager``）⇒ 实时会话继续识别、**继续
+    把切出来的句子送去翻译** ⇒ 译文又回来（原文也会立刻长回来）。
+
+    ⇒ 「清空」的语义 = **什么都清掉** ⇒ 实时会话也停。
+
+    ⚠️⚠️ **端点改成 async**（2026-11-28）—— 停实时会话要 ``await``
+    （``session.stop()`` 要 await worker 协程）⇒ 端点必须是 async。
+
+    ⚠️ **但停 worker 那 1.25 s 的阻塞**（wdndds 往 side topic 重发 5 次
+    stop 信号）**不能占着事件循环** ⇒ ``svc.reset()`` 丢线程池里跑
+    （``run_in_threadpool``）—— 效果跟原来那个**同步端点**一样
+    （FastAPI 的同步端点本来就在线程池里跑），只是现在能 await 了。
     """
     svc = get_asr_service()
-    svc.reset()
+    # ⚠️ **先停实时会话**（快）⇒ 它不会再往翻译队列里塞新句子 ⇒
+    #    后面的 ``_clear_translation()`` 才清得干净。
+    await get_live_asr_service().stop_all()
+    # ⚠️ 停 worker 是**阻塞**的 ⇒ 丢线程池，别占着事件循环。
+    await run_in_threadpool(svc.reset)
     return {"ok": True, "snapshot": svc.snapshot()}
 
 
@@ -630,88 +643,18 @@ async def delete_live_stop(
 
 
 # --------------------------------------------------------------------------- #
-# 板载麦克风（设备端 ALSA 采集）
+# ⚠️ 「板载麦克风」那组端点**已删除**（2026-11-28 用户要求去掉那个来源）
+#
+# 原来在这里的是 ``/live/board/{devices,start,stop,status}`` 四个端点
+# （它们只服务于页面上的「板载麦克风」页签）⇒ 连同 ``board_mic.py``
+# 整个模块一起删了 —— 留着就是**没人调的死代码**，而且那个 start 端点
+# 能起一个**占住声卡**的采集进程。
+#
+# ⇒ 实时采集现在**只有「浏览器麦克风」**一条路。
+# ⇒ 宿主那个独立采集工具（``tools/asr_mic_agent.py``）**不受影响** ——
+#    它走的是 ``/live/start`` → ``/live/chunk`` → ``/live/finish``，
+#    不碰这四个已删的端点。
 # --------------------------------------------------------------------------- #
-@router.get("/live/board/devices")
-async def get_board_devices() -> dict:
-    """本机可用的 ALSA 采集设备（UI 下拉用）。"""
-    ctl = get_board_mic()
-    return {"ok": True, "devices": ctl.devices(),
-            "default_device": DEFAULT_DEVICE}
-
-
-@router.post("/live/board/start")
-async def post_board_start(device: Optional[str] = Body(None,
-                                                        embed=True)) -> dict:
-    """起板载麦克风采集（独立进程）。
-
-    请求体 ``{"device": "hw:1,0"}``（省略则用默认设备）。
-
-    ⚠️ 采集进程自己开实时会话、自己推流 —— 服务端不碰声卡。
-    """
-    _require_live_enabled()
-    ctl = get_board_mic()
-    try:
-        st = ctl.start(device or "")
-    except BoardMicError as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
-    return {"ok": True, **st}
-
-
-@router.post("/live/board/stop")
-async def post_board_stop() -> dict:
-    """停板载麦克风采集（SIGTERM → agent 优雅收尾）。"""
-    ctl = get_board_mic()
-    # ⚠️⚠️ **不能**直接调 ``ctl.stop()``。
-    #
-    # ``ctl.stop()`` 是**同步阻塞**的（等 agent 退出，最多 8 s）——
-    # 写在 ``async def`` 端点里等于**把事件循环堵死**。而 agent 收到
-    # SIGTERM 后正要 POST ``/live/finish`` 收尾，那个请求正好排在被
-    # 堵死的事件循环后面 → **互相等**：
-    #
-    #   webui: ctl.stop() 等 agent 退出 ─┐
-    #   agent: /live/finish 等 webui 处理 ─┘  → agent 被 SIGKILL，
-    #   ``/live/finish`` 永远丢，live 会话残留到 600 s TTL。
-    #
-    # 实测症状：stop 端点耗时 5055 ms（= grace 秒数）、agent 日志停在
-    # 「收到信号 15，准备收尾」、webui 日志在这 5 秒里**一条请求都没有**。
-    #
-    # 所以 ``stop`` 丢到线程里跑 —— 事件循环保持响应，``/live/finish``
-    # 才处理得掉。
-    result = await asyncio.to_thread(ctl.stop)
-    # 安全网：agent 万一被 SIGKILL（没走完 finish）→ 把板载会话收掉，
-    # 别让它占着 SDK 会话直到 600 s TTL。
-    closed = await _close_board_live_sessions()
-    return {**result, "closed_sessions": closed}
-
-
-async def _close_board_live_sessions() -> int:
-    """收掉所有**板载**来源的实时会话；返回收掉几个。
-
-    只收 ``source == "board"`` 的 —— 浏览器采集的会话归浏览器自己管
-    （``/live/stop``），不该被板载麦克风的停止顺手带走。
-    """
-    mgr = get_live_asr_service()
-    closed = 0
-    for s in mgr.sessions():
-        if s.source != "board":
-            continue
-        try:
-            await s.stop()
-        except Exception as e:  # noqa: BLE001
-            _LOG.debug("board live session stop failed: %s", e)
-        mgr.drop(s.stream_id)
-        closed += 1
-    if closed:
-        _LOG.info("board mic stop: 收掉 %s 个板载实时会话", closed)
-    return closed
-
-
-@router.get("/live/board/status")
-async def get_board_status() -> dict:
-    """板载麦克风采集进程的状态。"""
-    ctl = get_board_mic()
-    return {"ok": True, **ctl.status()}
 
 
 # --------------------------------------------------------------------------- #

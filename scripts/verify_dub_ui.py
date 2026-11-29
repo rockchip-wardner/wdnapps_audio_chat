@@ -48,6 +48,18 @@ _OK = 0
 _FAIL: list = []
 
 
+def _reset_asr(base: str) -> None:
+    """清掉服务端「上次识别」的残留（见 ``main`` 里的说明）。"""
+    import urllib.request  # noqa: PLC0415
+
+    try:
+        req = urllib.request.Request(base + "/api/qwen3-asr/reset", method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] reset 失败（不致命）：{exc}")
+
+
 def check(name: str, cond: bool, extra: str = "") -> None:
     global _OK
     if cond:
@@ -84,6 +96,19 @@ def main() -> int:
     posts: list[dict] = []
     resets: list[int] = []
     errors: list[str] = []
+
+    # ⚠️⚠️ **先把上一轮的结果清掉**（2026-11-28 修）—— 服务端会**记住**
+    # 「上次识别」并把那个**源路径**回填到页面 ⇒ 页面会拿它去请求
+    # ``/api/qwen3-asr/media`` ⇒ 如果那个路径在允许的根目录之外
+    # （``/userdata``）⇒ 媒体端点**回 400** ⇒ 浏览器控制台记一条 error
+    # ⇒ 本脚本的「页面没有 JS 报错」那条断言**假失败**。
+    #
+    # 实测踩到：上一个脚本（``verify_asr_wizard.py`` 的 V3）刚识别过
+    # ``/tmp/asr_ref/asr_16k_mono_s16.wav``（在 ``/userdata`` 之外）⇒
+    # 本脚本一开页就 400。
+    #
+    # ⇒ 这里显式 ``POST /api/qwen3-asr/reset`` ⇒ 前置条件不靠运气。
+    _reset_asr(BASE)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True,
@@ -137,10 +162,18 @@ def main() -> int:
         check("配音导出块是显示的", not _hidden(page, "#asr-dub-block"))
 
         section("B2. 麦克风来源 ⇒ **同传照旧**、配音块隐藏")
-        page.click(".asr-source-tab[data-source='board']")
-        page.wait_for_timeout(1200)
-        check("板载麦：同传块是显示的", not _hidden(page, "#asr-interp-block"))
-        check("板载麦：配音导出块是隐藏的", _hidden(page, "#asr-dub-block"))
+        # ⚠️ **「板载麦克风」这个来源已去掉**（2026-11-28 用户要求）⇒
+        #    页签**不该存在**，面板也不该存在 ⇒ 断言钉住，防回退。
+        check("**没有**「板载麦克风」页签",
+              page.locator(".asr-source-tab[data-source='board']").count() == 0,
+              "板载页签还在")
+        check("**没有**板载面板（#asr-panel-board）",
+              page.locator("#asr-panel-board").count() == 0,
+              "板载面板还在")
+        check("来源页签只剩三个（文件 / 视频 / 浏览器麦）",
+              page.locator("#asr-source-tabs .asr-source-tab").count() == 3,
+              "个数 = %d" % page.locator(
+                  "#asr-source-tabs .asr-source-tab").count())
         page.click(".asr-source-tab[data-source='browser']")
         page.wait_for_timeout(1200)
         check("浏览器麦：同传块是显示的", not _hidden(page, "#asr-interp-block"))
@@ -267,13 +300,17 @@ def main() -> int:
               set(opts["dub"]) <= set(opts["tr"]),
               f"导出={opts['dub']!r} 显示={opts['tr']!r}")
 
-        section("B5. 识别的按钮必须与「配音导出」**同一档位置**")
-        # ⚠️ **为什么要有这条**（2026-11-27 用户要求）——
-        #   「停止 / 开始识别」原来挂在**页面最底下**（结果框正上方），
-        #   而「配音导出」的「生成配音版 / 停止」是**控件行里并排**的
-        #   ⇒ 同一张卡上两套按钮位置完全不一样 ⇒ 用户要求把前者也搬上去，
-        #   跟「显示语言」「实时翻译」开关并排。
-        # ⇒ 现在这两个按钮在「实时翻译」那一行里 ⇒ 断言钉住，防回退。
+        section("B5. 识别的按钮必须在**独立的「实时识别」区**里")
+        # ⚠️ **为什么要有这条**（2026-11-28 用户要求）——
+        #   「开始识别 / 停止」原来夹在**「实时翻译」那一行**里 ⇒ 按钮管的是
+        #   **识别**，却挂在**翻译**名下 ⇒ 用户想「怎么开始」先撞上翻译。
+        #   同理「浏览器麦克风」的采集控件原来在**「输入来源」**里面 ⇒ 它
+        #   也是识别的一部分，却跟「选哪个源」混在一起。
+        # ⇒ 现在**「实时识别」是一个独立的区**（``#asr-rec-block``），
+        #   里面装**所有「把识别跑起来」的东西**：
+        #     * ``#asr-rec-run`` —— 文件 / 视频：开始识别 / 停止；
+        #     * ``#asr-rec-mic`` —— 浏览器麦：采集控件。
+        # ⇒ 断言钉住，防回退。
         #
         # ⚠️ **2026-11-27 用户要求：「清空」全部去除** ⇒ 这里只剩**两个**
         #    按钮（「清空」挪到「实时结果」旁边了 ⇒ 见 G 段）。
@@ -281,34 +318,35 @@ def main() -> int:
             """() => {
                 const ids = ['asr-stop-btn', 'asr-start-btn'];
                 const tr = document.getElementById('asr-tr-block');
+                const rec = document.getElementById('asr-rec-block');
+                const run = document.getElementById('asr-rec-run');
+                const mic = document.getElementById('asr-rec-mic');
                 const ctrl = document.querySelector('.asr-controls');
-                const row = tr ? tr.querySelector('.asr-tr-head') : null;
-                const run = tr ? tr.querySelector('.asr-tr-run') : null;
+                const src = document.getElementById('asr-source-tabs');
                 const sel = document.getElementById('asr-tr-target');
                 const y = (el) => el ? Math.round(el.getBoundingClientRect().y) : -1;
-                const mid = (el) => {
-                    if (!el) return -1;
-                    const r = el.getBoundingClientRect();
-                    return Math.round(r.y + r.height / 2);
-                };
+                const inBox = (box) => ids.filter((id) => !!box
+                    && !!box.querySelector('#' + id));
                 return {
-                    inTr: ids.filter((id) => !!tr.querySelector('#' + id)),
+                    inRec: inBox(rec),
+                    inRun: inBox(run),
+                    // ⚠️ **必须不在「实时翻译」块里** —— 这正是本次重排要
+                    //    消灭的那件事 ⇒ 单独一条断言钉死。
+                    inTr: tr ? inBox(tr) : [],
                     inCtrl: ids.filter((id) => !!ctrl && !!ctrl.querySelector('#' + id)),
-                    sameRow: ids.every((id) => {
-                        const e = document.getElementById(id);
-                        return !!(row && e && row.contains(e));
-                    }),
+                    // 麦克风采集控件归「实时识别」区管，**不在「输入来源」里**。
+                    micInRec: !!mic && !!rec && rec.contains(mic),
+                    micInSource: !!mic && !!src && src.contains(mic),
                     oneGroup: ids.every((id) => {
                         const e = document.getElementById(id);
-                        return !!(run && e && run.contains(e));
+                        const g = run ? run.querySelector('.asr-btn-group') : null;
+                        return !!(g && e && g.contains(e));
                     }),
-                    btnY: y(document.getElementById('asr-start-btn')),
+                    // 「实时识别」区在「实时翻译」区**上面**（DOM 顺序 = 视觉
+                    // 顺序）⇒ 用户先看到「怎么开始」，再看到「怎么翻译」。
+                    recY: y(rec),
+                    trY: y(tr),
                     selY: y(sel),
-                    // ⚠️ **比垂直中心，不比顶边** —— 按钮和下拉的**高度不同**
-                    //    （``align-items: center``）⇒ 顶边差几像素是正常的，
-                    //    只要在**同一行**就对了。
-                    btnMid: mid(document.getElementById('asr-start-btn')),
-                    selMid: mid(sel),
                     ctrlHasMode: !!(ctrl && ctrl.querySelector('#asr-mode')),
                     dubInRow: (() => {
                         const d = document.getElementById('asr-dub-block');
@@ -318,14 +356,23 @@ def main() -> int:
                     })(),
                 };
             }""")
-        check("两个按钮都在「实时翻译」块里", len(btns["inTr"]) == 2,
+        check("两个按钮都在**「实时识别」区**里", len(btns["inRec"]) == 2,
+              f"实际 = {btns['inRec']!r}")
+        check("两个按钮在「实时识别」区的**「开始识别 / 停止」那一行**里",
+              len(btns["inRun"]) == 2, f"实际 = {btns['inRun']!r}")
+        check("两个按钮**不在**「实时翻译」块里", not btns["inTr"],
               f"实际 = {btns['inTr']!r}")
         check("这两个按钮**不在**页面底部的控制行里", not btns["inCtrl"],
               f"实际 = {btns['inCtrl']!r}")
-        check("这两个按钮与「显示语言」**并排在同一行**", btns["sameRow"]
-              and abs(btns["btnMid"] - btns["selMid"]) <= 12,
-              f"按钮中心 y={btns['btnMid']} 下拉中心 y={btns['selMid']}")
+        check("「浏览器麦克风」的采集控件在**「实时识别」区**里",
+              btns["micInRec"], "防回退")
+        check("采集控件**不在**「输入来源」区里", not btns["micInSource"],
+              "防回退")
         check("这两个按钮**成组**（窄屏时整组换行，不拆散）", btns["oneGroup"])
+        check("「实时识别」区在「实时翻译」区**上面**",
+              btns["recY"] >= 0 and btns["trY"] >= 0
+              and btns["recY"] < btns["trY"],
+              f"rec y={btns['recY']} tr y={btns['trY']}")
         check("「配音导出」的「生成配音版」也在它自己的控件行里",
               btns["dubInRow"], "防回退")
         check("底部的「显示模式」下拉还在结果区那边", btns["ctrlHasMode"])
@@ -353,6 +400,10 @@ def main() -> int:
         #   「开始识别」在**最后**，跟「配音导出」那一行（生成配音版 / 停止）
         #   的读法也不一致 ⇒ 用户要求改成「开始识别 → 停止 → 清空」，
         #   「配音导出」也补一个「清空」⇒ 两行**同一种读法**。
+        #
+        # ⚠️ **2026-11-28 重排后**：这两个按钮已经搬去**独立的「实时识别」
+        #    区**了 ⇒ 下面的 ``trIds`` 只是**历史命名**（id 没变）⇒ 断言
+        #    文案跟着改成「实时识别」。
         order = page.evaluate(
             """() => {
                 const x = (id) => {
@@ -385,7 +436,7 @@ def main() -> int:
         # ⚠️ **顺序里没有「清空」了**（2026-11-27 用户要求）—— 两个「清空」
         #    按钮**都去掉**，统一挪到「实时结果」旁边（见 G2 段）⇒ 这里只
         #    剩「开始识别 → 停止」/「生成配音版 → 停止」。
-        check("「实时翻译」两个按钮的顺序 = 开始识别 → 停止",
+        check("「实时识别」两个按钮的顺序 = 开始识别 → 停止",
               order["trText"] == ["开始识别", "停止"]
               and order["trX"] == sorted(order["trX"]),
               f"实际 = {order['trText']!r} x={order['trX']!r}")

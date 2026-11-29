@@ -41,10 +41,6 @@
       {
         "method": "DELETE",
         "path": "/api/qwen3-asr/live/stop"
-      },
-      {
-        "method": "POST",
-        "path": "/api/qwen3-asr/live/board/stop"
       }
     ],
     "stop_sync_endpoints": [
@@ -55,10 +51,6 @@
       {
         "method": "DELETE",
         "path": "/api/qwen3-asr/live/stop"
-      },
-      {
-        "method": "POST",
-        "path": "/api/qwen3-asr/live/board/stop"
       }
     ]
   },
