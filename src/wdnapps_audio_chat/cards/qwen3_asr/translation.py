@@ -416,6 +416,40 @@ class TranslationService:
             finally:
                 self._queue.task_done()
 
+    def _slow_retry(self, mgr, item: "_Item", target: str) -> Optional[str]:
+        """快档失败后的**慢档兜底** —— **只有配音导出那一批**才走。
+
+        返回译文（成功）或 ``None``（还是不行）。
+
+        ⚠️ **为什么只给导出兜底**：
+
+        * 快档（``translate_one_fast``）**最多 2 条措辞** ⇒ 模型复读原文时
+          这两条常常都复读 ⇒ 这句没译文；
+        * 慢档（``translate_one_slow``）**最多 5 条** ⇒ 还有机会；
+        * 但慢档每句多烧 **3 次推理** ⇒ **流式场景**（同传 / 画面字幕）
+          字幕滞后会明显变大 ⇒ **不兜底**。
+
+        ⇒ 判据：``item.strict_target`` = 这一批**自带目标语言** ⇒ 只有
+        配音导出那一批会带（页面的行级/句级都不带）⇒ 天然只给导出兜底。
+
+        ⚠️ ``force=True``：**负缓存**（300 s）会把这条刚失败过的句子直接
+        挡掉 ⇒ 不绕过就等于没重试。
+        """
+        if not item.strict_target:
+            return None
+        try:
+            out, _perf = mgr.translate_sentence_slow(
+                item.text, item.lang, target, force=True)
+        except Exception as exc:  # noqa: BLE001 — 兜底失败就当没翻出来
+            LOG.info("translation: 慢档也没翻出来（第 %s 句）：%s",
+                     item.index, exc)
+            return None
+        text = (out or "").strip()
+        if not text:
+            return None
+        LOG.info("translation: 慢档救回第 %s 句（%r）", item.index, text[:40])
+        return text
+
     def _handle(self, item: _Item) -> None:
         # ⚠️ **「清空」之后到的旧句子 ⇒ 丢掉**（见 :attr:`_gen`）。
         # 不丢的话，用户刚点完「清空」，页面上又冒出一行译文。
@@ -492,19 +526,45 @@ class TranslationService:
                 status = "done"
             except Exception as exc:  # noqa: BLE001
                 name = type(exc).__name__
+                # ⚠️ **失败时**才把原文塞回去（成功路径的 ``text`` 不能被覆盖）。
+                ok = False
                 if name == "UnsupportedLanguageError":
                     status = "failed"
                     reason = str(exc)
                 elif name == "NpuQualityError":
-                    status = "failed"
-                    reason = "这句没翻出来（显示原文）"
+                    # ⚠️⚠️ **慢档兜底**（2026-11-30）—— 只有**配音导出**
+                    # 那一批才兜（``strict_target`` = 这一批自带目标语言
+                    # ⇒ 导出那一批；页面的行级/句级都不带 ⇒ 不兜）。
+                    #
+                    # 为什么：快档（``translate_one_fast``）**只试 2 条措辞**
+                    # ⇒ 模型「把原文微调一下吐回来」时这两条常常都复读
+                    # ⇒ 这句就没译文（真机《圆桌派》：导出 170 句里 7 句）。
+                    # **慢档**（``translate_one_slow``）有 **5 条**措辞
+                    # ⇒ 还有机会翻出来。
+                    #
+                    # ⚠️ 必须 ``force=True``：**负缓存**（300 s，
+                    # ``npu_provider._is_known_bad``）会把这条刚失败过的
+                    # 句子直接挡掉 ⇒ 不绕过就等于没重试。
+                    #
+                    # ⚠️ **流式场景绝不兜底** —— 每句多试 3 次推理 ⇒
+                    # 字幕滞后明显变大（快档存在的意义就是「最多 2 次」）。
+                    slow = self._slow_retry(mgr, item, target)
+                    if slow is not None:
+                        text = slow
+                        status = "done"
+                        reason = ""
+                        ok = True
+                    else:
+                        status = "failed"
+                        reason = "这句没翻出来（显示原文）"
                 elif isinstance(exc, RuntimeError):
                     status = "unavailable"
                     reason = "翻译模型未启用"
                 else:
                     status = "failed"
                     reason = "翻译失败: %s" % exc
-                text = item.text
+                if not ok:
+                    text = item.text
                 LOG.info("translation: 第 %s 句 %s（%s）", item.index, status,
                          reason or exc)
 
