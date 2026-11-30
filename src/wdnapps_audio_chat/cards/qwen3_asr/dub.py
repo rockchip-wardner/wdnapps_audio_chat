@@ -181,6 +181,81 @@ _DUB_WAIT_LOCAL_TTS_SEC = 180.0
 _UNSAFE_NAME = re.compile(r"[^\w一-鿿.\-]+")
 
 
+# --------------------------------------------------------------------------- #
+# 「这句到底翻出来没有」的判据（2026-11-30）
+# --------------------------------------------------------------------------- #
+#
+# ⚠️⚠️ **为什么导出要单独判一次**（实测 2026-11-30，用户报「导出成英文，
+# 结果还有中文」）：
+#
+# * 翻译**失败**时，后端广播的 ``text`` 是**原文**（这样界面能显示
+#   「原文（未翻译）」）⇒ 只判「译文非空」就会把**原文当译文**；
+# * 「源语 == 目标语」时后端**透传**（不浪费推理）⇒ 译文也是原文 ——
+#   在「源语≠目标语」的导出里，那同样是**假的译文**。
+#
+# ⇒ 真机实测（《圆桌派》EP01 导出成英文，1424 句）：
+#   **62 句（4.3%）**的「英文译文」就是中文原文 ⇒ 画面上「英文」那行显示
+#   中文、英文音色把中文念出来。另有 **13 句**是「只有标点」的碎片。
+#
+# ⇒ 所以导出这条路上，**「没翻出来」必须显式标出来**，不许冒充译文。
+
+def _norm_text(text: str) -> str:
+    """比两段文字「是不是同一句」用的口径（忽略空白与标点差异）。"""
+    return "".join((text or "").split())
+
+
+def _has_content(text: str) -> bool:
+    """这段文字**有没有值得翻 / 值得念的内容**（字母 / 汉字 / 数字）。
+
+    ⚠️ 与翻译服务的**批次缓存**同一个口径（``translation.py::_remember``）
+    ⇒ 「只有标点」的碎片不进导出（TTS 会去念「。」）。
+    """
+    return any(ch.isalnum() for ch in (text or ""))
+
+
+def _lang_pair(job: "DubJob") -> tuple:
+    """(源语, 目标语) —— 归一成 provider 的语言 key（认不出就是空串）。"""
+    try:
+        from app.core.translate.npu_provider import normalize_language
+        return (normalize_language(job.source_lang or ""),
+                normalize_language(job.target_lang or ""))
+    except Exception:  # noqa: BLE001 —— 宿主那边认不出就按原样比
+        return ((job.source_lang or "").strip(),
+                (job.target_lang or "").strip())
+
+
+def _is_real_translation(orig: str, trans: str, status: str,
+                         src: str, tgt: str) -> bool:
+    """这句「译文」是不是**真的翻成了目标语言**。
+
+    ⚠️ **三条判据（缺一不可）**：
+
+    ① ``status`` 必须是 ``done``（``skipped`` 只在「同语种」时才算数）；
+    ② **同语种**导出（**按文种校正后**的源语 == 目标语）⇒ ``译文 == 原文``
+       是**应该的**（透传，不浪费推理）⇒ 算数；
+    ③ **跨语种**导出 ⇒ 译文**不能和原文一样**（一样 = 没翻出来）。
+
+    ⚠️ **源语要按「文种」校正**（``resolve_source_language``）—— ASR 偶尔把
+    中文判成 English（实测《圆桌派》**46/1015 轮**）⇒ **不校正就会**把
+    「源语==目标语」当成同语种 ⇒ 把**中文原文**当成合法的英文译文放过去。
+
+    ⚠️ **认不出源语**（``src`` 为空）时**只按 status 判** —— 宁可放过，
+    也不能把正常的译文误杀。
+    """
+    if status not in ("done", "skipped"):
+        return False
+    if not src or not tgt:
+        return True          # 认不出语言 ⇒ 只信 status
+    try:
+        from app.core.translate.npu_provider import resolve_source_language
+        src_eff = resolve_source_language(orig or "", src, tgt)
+    except Exception:  # noqa: BLE001 —— 校正失败就按原源语比
+        src_eff = src
+    if src_eff == tgt:
+        return True          # 真的是同语种（透传合理）
+    return _norm_text(trans) != _norm_text(orig)
+
+
 def sanitize_name(part: str, fallback: str = "x") -> str:
     """把一段文字变成能安全进文件名的片段。"""
     s = _UNSAFE_NAME.sub("_", (part or "").strip()).strip("._")
@@ -610,33 +685,45 @@ def split_audio_track(video: Path, out_wav: Path) -> Tuple[float, float]:
                 origin = 0.0
 
         resampler = av.AudioResampler(format="fltp", layout="mono")
-        chunks: List[Any] = []
-        for frame in container.decode(audio=0):
-            resampled = resampler.resample(frame)
-            items = resampled if isinstance(resampled, list) else [resampled]
-            for item in items:
-                if item is None:
-                    continue
-                chunks.append(item.to_ndarray().reshape(-1))
-        try:
-            tail = resampler.resample(None)
-            items = tail if isinstance(tail, list) else [tail]
-            for item in items:
-                if item is not None:
-                    chunks.append(item.to_ndarray().reshape(-1))
-        except Exception:  # noqa: BLE001
-            pass
-        if not chunks:
-            raise ValueError("音轨解出来是空的")
-        pcm = np.concatenate(chunks).astype("<f4")
+        # ⚠️⚠️ **边解边写，不要攒在内存里**（2026-11-30 修）——
+        #
+        # 原来是把**整条音轨**的帧全塞进 ``chunks``，最后再
+        # ``np.concatenate`` 一次 ⇒ **峰值 = 两份全量**。
+        #
+        # ⇒ 98 分钟 × 48 kHz × float32 = **1.1 GB/份** ⇒ 峰值 **2.3 GB**
+        # ⇒ 8 GB 的板子上**直接把 Web 服务 OOM 掉**（实测 2026-11-30：
+        # ``Out of memory: Killed process (uvicorn) anon-rss 4368896kB``
+        # ⇒ 导出作业连 ASR 都没跑完就没了）。
+        #
+        # ⇒ 现在：每解一帧就**立刻**写进 WAV ⇒ 内存**平的**（一帧的量级）。
         out_wav.parent.mkdir(parents=True, exist_ok=True)
+        total = 0
         with wave.open(str(out_wav), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(rate)
-            wf.writeframes(
-                (np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
-        return origin, len(pcm) / float(max(1, rate))
+
+            def _write(items: Any) -> None:
+                nonlocal total
+                for item in (items if isinstance(items, list) else [items]):
+                    if item is None:
+                        continue
+                    arr = item.to_ndarray().reshape(-1)
+                    if arr.size == 0:
+                        continue
+                    wf.writeframes((np.clip(arr, -1.0, 1.0) * 32767.0)
+                                   .astype("<i2").tobytes())
+                    total += int(arr.size)
+
+            for frame in container.decode(audio=0):
+                _write(resampler.resample(frame))
+            try:
+                _write(resampler.resample(None))
+            except Exception:  # noqa: BLE001
+                pass
+        if total <= 0:
+            raise ValueError("音轨解出来是空的")
+        return origin, total / float(max(1, rate))
     finally:
         try:
             container.close()
@@ -1384,7 +1471,25 @@ class DubEngine:
             # ⚠️ **一定要摘掉监听器** —— 它挂在**全局单例**（翻译服务）上
             # ⇒ 留着的话，后面的译文也会往这个（已经结束的）作业里塞。
             tr.clear_result_listener()
+        return self._collect_sentences(job, collected)
+
+    def _collect_sentences(self, job: DubJob,
+                            collected: Dict[int, DubSentence]
+                            ) -> List[DubSentence]:
+        """把「翻译结果」整理成**能进导出**的句子（2026-11-30 抽出来，好测）。
+
+        ⚠️⚠️ **核心判据：没翻出来的句子不许冒充译文** ——
+        翻译失败时后端广播的 ``text`` 是**原文** ⇒ 只判「非空」就会把中文
+        塞进英文轨（真机实测《圆桌派》导出 1424 句里有 62 句这样 = 4.3%）。
+
+        ⇒ 没翻出来的句子：**保留原文、译文清空** ⇒ 画面字幕只显示原文那行、
+        TTS 不念它、界面标「（未翻译）」。
+
+        ⚠️ **只有标点的碎片直接丢掉**（同批次缓存的口径）⇒ TTS 不会去念「。」
+        """
         out: List[DubSentence] = []
+        untranslated = 0
+        src, tgt = _lang_pair(job)
         for idx in sorted(collected):
             s = collected[idx]
             if not s.trans:
@@ -1393,7 +1498,19 @@ class DubEngine:
                 continue
             if s.end_sec <= s.start_sec:
                 s.end_sec = s.start_sec + _MIN_CUE_SEC
+            if not _has_content(s.trans):
+                continue
+            if not _is_real_translation(s.orig, s.trans, s.status, src, tgt):
+                s.trans = ""
+                untranslated += 1
             out.append(s)
+        if untranslated:
+            # ⚠️ **说清楚** —— 用户得知道「导出里有几句没有译文」。
+            job.warnings.append(
+                "{} 句没翻出来（模型没给出译文）⇒ 这些句子只有原文，"
+                "没有译文也没有配音".format(untranslated))
+            LOG.info("dub: %d 句没翻出来 ⇒ 只保留原文（不冒充译文）",
+                     untranslated)
         return out
 
     # ------------------------------------------------------------------ #
@@ -1483,6 +1600,8 @@ class DubEngine:
             return []
 
         out: List[DubSentence] = []
+        untranslated = 0
+        src, tgt = _lang_pair(job)
         for r in rows:
             orig = str(r.get("orig") or "").strip()
             trans = str(r.get("trans") or "").strip()
@@ -1497,10 +1616,27 @@ class DubEngine:
                 continue
             if en <= st:
                 en = st + _MIN_CUE_SEC
+            # ⚠️ **只有标点的碎片不进导出**（同批次缓存的口径）。
+            if not _has_content(trans):
+                continue
+            # ⚠️⚠️ **「没翻出来」不许冒充译文**（2026-11-30 修）——
+            #
+            # ⚠️ **批次缓存只记「成功的译文」**（``translation.py::_remember``）
+            # ⇒ 失败的句子**根本不在这里** ⇒ 这条路默认就是干净的。
+            # ⇒ 但**「源语==目标语」的透传**（ASR 把中文判成 English 时）
+            # 仍可能把中文塞进来 ⇒ 这里补一道**同样的判据**（口径一致）。
+            status = str(r.get("status") or "done")
+            if not _is_real_translation(orig, trans, status, src, tgt):
+                trans = ""
+                untranslated += 1
             out.append(DubSentence(orig=orig, trans=trans,
-                                   start_sec=st, end_sec=en))
+                                   start_sec=st, end_sec=en, status=status))
         if not out:
             return []
+        if untranslated:
+            job.warnings.append(
+                "{} 句没翻出来（模型没给出译文）⇒ 这些句子只有原文，"
+                "没有译文也没有配音".format(untranslated))
         # ⚠️⚠️ **覆盖度检查** —— 页面那次识别的句子**不一定覆盖整段**：
         #
         # * **行级翻译**（视频来源）是**前端字幕推进到哪一行才送来哪一行**
@@ -1552,14 +1688,28 @@ class DubEngine:
         tts_lang = self._tts_language(job.target_lang)
         rate = 24000
         segs: List[Tuple[float, float, float, Any]] = []
+        # ⚠️⚠️ **placements 与 sentences 一一对应**（2026-11-30 修）——
+        #
+        # ``_render_video`` 拿 ``zip(sentences, placements)`` 配字幕 ⇒
+        # 少一个就会**整体错位**（第 i 句的字幕拿到第 i+1 句的时间）。
+        # ⇒ 没译文的句子也要**占一个位**（零时长）。
+        placements: List[Tuple[float, float, float]] = []
         cursor = 0.0
         for i, s in enumerate(sentences):
             if self._cancelled():
                 raise RuntimeError("用户取消了")
             self._set_phase(job, "合成语音中",
                             0.55 + 0.28 * (i / float(max(1, len(sentences)))))
-            text = (s.trans or s.orig).strip()
+            # 原句在**容器**里的起点（ASR 给的是音轨相对时间）
+            orig_start = origin_sec + float(s.start_sec)
+            # ⚠️⚠️ **没译文的句子不合成**（2026-11-30 修）——
+            #
+            # 原来写的是 ``(s.trans or s.orig)`` ⇒ 译文为空时**拿原文去念**
+            # ⇒ 英文音色把中文念出来 —— 这是「导出成英文却还有中文」的
+            # **另一半**（前面是屏幕上显示，这半是声音里念）。
+            text = (s.trans or "").strip()
             if not text:
+                placements.append((orig_start, orig_start, orig_start))
                 continue
             pcm, sr = synthesize_pcm(
                 text=text,
@@ -1574,14 +1724,13 @@ class DubEngine:
             # 否则配音会比字幕慢半拍。
             arr = _trim_silence(arr, rate)
             dur = len(arr) / float(max(1, rate))
-            # 原句在**容器**里的起点（ASR 给的是音轨相对时间）
-            orig_start = origin_sec + float(s.start_sec)
             if align:
                 # ⚠️ **不早于上一句的结束** —— 否则两句话会叠在一起念。
                 start = max(orig_start, cursor)
             else:
                 start = cursor
             segs.append((orig_start, start, start + dur, arr))
+            placements.append((orig_start, start, start + dur))
             cursor = start + dur
         if not segs:
             raise RuntimeError("没有句子能合成")
@@ -1604,7 +1753,6 @@ class DubEngine:
                     pieces.append(gap)
                 pieces.append(arr)
         joined = np.concatenate(pieces).astype("<f4")
-        placements = [(o, st, en) for (o, st, en, _a) in segs]
         return joined.tobytes(), rate, placements
 
     @staticmethod

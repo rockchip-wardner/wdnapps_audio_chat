@@ -7586,16 +7586,18 @@ const Qwen3Asr = {
     const srcLang = this._srcLangLabel(this._dub.sourceLang);
     const tgtLang = this._dubTgtLangLabel(this._dub.targetLang);
     const cap = document.getElementById("asr-dub-out-cap");
-    if (cap) {
-      const head = "配音导出结果 · 一句一句";
-      const pair = (srcLang || tgtLang)
-        ? "（源语言：" + (srcLang || "未知") +
-          " → 导出语言：" + (tgtLang || "未知") + "）"
-        : "";
-      cap.textContent = head + pair;
-    }
+    // ⚠️ 标题在**渲染完**之后写（下面）⇒ 才能带上「有几句没翻出来」。
 
     if (!box._rows) box._rows = new Map();
+    // ⚠️⚠️ **「没翻出来」的句子要标出来**（2026-11-30 修）——
+    //
+    // 以前后端把「翻译失败」的句子的 ``trans`` 也填成**原文** ⇒ 这一行
+    // 显示成「英语 English <中文>」⇒ 用户以为导出的英文版里混着中文
+    // （实测《圆桌派》导出：1424 句里 62 句这样）。
+    //
+    // ⇒ 现在后端把没翻出来的句子的 ``trans`` **清空** ⇒ 这里显示
+    // 「（未翻译）」⇒ **一眼分得清**，也不会被误当成译文。
+    let untranslated = 0;
     list.forEach((s, i) => {
       let row = box._rows.get(i);
       if (!row) {
@@ -7613,8 +7615,24 @@ const Qwen3Asr = {
       const src = row.querySelector(".asr-sent-src");
       const dst = row.querySelector(".asr-sent-dst");
       this._dubSetSentText(src, srcLang, s.orig || "");
-      this._dubSetSentText(dst, tgtLang, s.trans || "");
+      const hasTrans = !!(s.trans || "").trim();
+      if (!hasTrans) untranslated += 1;
+      this._dubSetSentText(dst, tgtLang,
+        hasTrans ? s.trans : "（未翻译）");
+      // ⚠️ **标出来**（灰一点）⇒ 一眼看出哪几行没有译文。
+      row.classList.toggle("asr-sent-untranslated", !hasTrans);
     });
+    // ⚠️ **把「有几句没翻出来」写进标题** —— 用户不用自己数。
+    if (cap) {
+      const extra = untranslated
+        ? "（其中 " + untranslated + " 句没翻出来）" : "";
+      const head = "配音导出结果 · 一句一句" + extra;
+      const pair = (srcLang || tgtLang)
+        ? "（源语言：" + (srcLang || "未知") +
+          " → 导出语言：" + (tgtLang || "未知") + "）"
+        : "";
+      cap.textContent = head + pair;
+    }
     // ⚠️ **新作业比旧的句子少** ⇒ 多出来的那些行要**删掉**
     //    （留着就是上一轮的旧结果）。
     for (const [i, row] of Array.from(box._rows.entries())) {

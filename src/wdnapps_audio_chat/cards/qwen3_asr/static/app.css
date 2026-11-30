@@ -893,6 +893,15 @@
   border-bottom: 1px dashed var(--border, #e5e7eb);
 }
 
+/* ⚠️ **没翻出来的那一句**（2026-11-30 修）——
+   翻译失败时后端把译文清空 ⇒ 那一行显示「（未翻译）」⇒ 灰一点，
+   一眼分得清「这句没有译文」与「这句的译文是空的」。 */
+.asr-sent-untranslated .asr-sent-dst {
+  color: #9ca3af;
+  font-style: italic;
+  border-left-color: #e5e7eb;
+}
+
 /* ------------------------------------------------------------------ *
  * 同传结果（页面底部，2026-11-25）
  *
