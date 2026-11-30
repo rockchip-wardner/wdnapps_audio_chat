@@ -3674,3 +3674,90 @@ ASR 卡的几个回归脚本**共享服务端状态** ⇒ 跑一个会**影响**
 `verify_asr_video_dual_subtitle.py` / `verify_asr_translate_toggle.py` /
 `verify_asr_seek_translate.py` / `verify_asr_file_translation_e2e.py`
 ⇒ 跑完**顺手把开关关掉**。
+
+## ⚠️⚠️ 片尾冻结帧的 **PTS 基准必须固定在循环外**（2026-11-30 真机踩到）
+
+「译文比原声长 ⇒ 把画面补到音轨那么长」那段（`cards/qwen3_asr/video_burn.py`
+的 `render_dubbed_video`）：
+
+```python
+base_pts90 = result.last_pts90          # ← 基准在循环**外**固定
+for k in range(pad):
+    pts90 = base_pts90 + (k + 1) * frame_dur
+```
+
+⚠️ **原来写的是 `result.last_pts90 + (k + 1) * frame_dur`** ⇒ 而
+`result.last_pts90` 在循环**里**每轮都被覆盖 ⇒ 基准自己往上爬 ⇒ 第 k 帧
+相对基准的偏移变成**三角数** `frame_dur × (1+2+…+k+1)`。
+
+⇒ **10 分钟的源能撑成 1:06:22**（实测：450 帧的冻结把末帧从 615 s 推到
+**3982.47 s**，与实测误差 **0.000 s**）。
+
+⇒ 教训（两条通用）：
+
+1. **「基准」不许既是循环变量**。凡是 `for k in range(n)` 里用 `x = base + k*d`
+   这种写法，`base` 必须**先存进局部变量**再进循环。
+2. **片尾冻结的帧数上限必须 ≥ 要补的秒数**（原来拍脑袋写死 `15 × fps`
+   ⇒ 译文比原声长超过 15 秒时**画面补不满音轨**）⇒ 现在按「补满 need」算，
+   另留 600 s 兜底（防 `audio_sec` 算错时冻出几小时静止画面）。
+
+回归：`scripts/verify_dub_export.py`（源码级 3 条 + 纯逻辑复算 2 条 +
+真机端到端 3 条）。
+
+## ⚠️⚠️ 配音导出**比原片长**不一定是 BUG（2026-11-30 真机定量）
+
+实测《圆桌派》10 分钟（中文 → 英文，171 句）：
+
+| | 数量 | 时长 | 语速 |
+|---|---|---|---|
+| 原声（中文） | 2287 汉字 | 535.4 s | **4.27 汉字/秒** |
+| 配音（英文） | 1816 词 / 6998 字母 / **2381 音节** | **718.5 s** | **3.31 音节/秒**、9.74 字母/秒 |
+
+人类英语朗读 **3.5~4.5 音节/秒**（≈150 wpm）、14~16 字母/秒 ⇒ **本板 TTS 慢
+17%（音节）/ 33%（字母）**。
+
+⇒ **译文并不变长**（2381 音节 ÷ 4.0 = 595 s ≈ 原片 599 s）⇒ **慢的全部来自
+TTS 语速**。落位规则 `start = max(原声起点, 上一句结束)` ⇒ 误差**单向累积**。
+
+⚠️ **模型没有语速参数**（`cards/tts/service.py::_infer_one` 的 `respond()`
+kwargs 里没有 speed/tempo）⇒ 想等长只能**事后用 sox `tempo` 压**（sox 14.4.2
+板上有；`service.py:1183` 的 `AplayWriter(..., tempo=req.tempo)` 是**播放侧**
+变速，不改变合成出的 PCM 时长）。
+
+完整分析（含 A~E 五个方案与代价）见
+`docs/DUB_EXPORT_DURATION_ANALYSIS.md`。
+
+## ⚠️⚠️ 配音导出**没有单句容错**（2026-11-30 连挂三次的取证）
+
+一次 10 分钟导出 = 171 次 TTS 调用 ⇒ **任何一次抖动 ⇒ 整个作业作废**
+（前面 5 分钟的识别 + 翻译 + 一半的合成全白跑）。本轮连挂的三个原因：
+
+| 时间 | 现象 | 根因 |
+|---|---|---|
+| 08:45 | `inference exceeded 60.0s` | worker 侧 60 s 串行 pump 预算被烧穿（`app/core/compute/workers/_base.py:159 _INFER_TIMEOUT_SEC = 60.0`）；那一句实际 63.04 s ⇒ **1/909 的长尾**，落在 RK182X PCIe 卡上 |
+| 09:43 | `session is closed` | **另一台机器（172.16.9.148）发了 `DELETE /api/compute/instances`** ⇒ 本机 TTS 被卸载 ⇒ 在飞的那一句报 session 关闭。⚠️ **算力 API 不校验来源** ⇒ 局域网任意机器都能禁用到本板 |
+| 09:47 | `合成没有产出音频` | TTS worker **静默死亡**时 `run_queued` 返回**空快照**而不报错（`app/core/audio/tts_bridge.py:415`） |
+
+⇒ **还没修**（本轮只记在报告 §5 的建议里）：
+
+1. 配音导出**单句重试**（worker 被重启后重试该句）；
+2. 算力 API 加**来源校验**（只允许本机 loopback 或已知管理端调用）；
+3. 导出**必须用本机 TTS**，借对端时直接失败并说清楚 —— 现在
+   `get_session()` 会**默默降级**到对端（`_source` 从 `spawned` 变 `adopted`）
+   ⇒ 又慢又不稳（2026-11-30 09:47 重启后实测：重启初期本机 worker 还在
+   `loading`，`get_session` 就已经改用对端了）。
+
+## ⚠️ 变量遮蔽：`src` 不能**既当源路径又当语言代码**（2026-11-30 真机踩到）
+
+`_reuse_page_result(job, src: Path, …)` 的入参 `src` 是**源文件的 Path**，
+但函数体里有一行 `src, tgt = _lang_pair(job)` ⇒ 后面那句 `src.name` 就变成
+「字符串没有 name」⇒ `AttributeError: 'str' object has no attribute 'name'`
+⇒ **整个导出作业当场崩**（实测：走「复用页面识别结果」这条路时必崩 ——
+只有这条路才会走到那句 `src.name`）。
+
+⇒ 修法：语言变量改名 `src_lang` / `tgt_lang`，取文件名用 `Path(src).name`。
+
+⚠️ **同类坑**：`_collect_sentences`（同一个文件）里也有 `src, tgt = _lang_pair(job)`
+—— 那一处**没有** `src` 入参 ⇒ 不炸。**凡是同一文件里出现两次同样的局部变量名，
+就要逐个查有没有被同名的入参遮蔽**。
+
