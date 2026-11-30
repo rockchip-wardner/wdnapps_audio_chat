@@ -520,11 +520,35 @@ def render_dubbed_video(
                     # ⚠️ **必须 ceil** —— ``int(0.98)`` = 0 ⇒ 差 0.02 秒
                     # 也不补 ⇒ 片尾照样被切断。
                     pad = int(math.ceil(need * float(max(1, fps))))
-                    pad = max(0, min(pad, int(15 * float(max(1, fps)))))
+                    # ⚠️⚠️ **上限是「补满音轨」，不是拍脑袋的 15 秒**
+                    # （2026-11-30 修）——
+                    #
+                    # 这段冻结的**目的**就是「把画面补到音轨那么长」
+                    # （见上面那段注释）⇒ 上限必须 ≥ need，否则片尾的音频
+                    # 就没有画面（播放器只能把最后一帧定格，几分钟都是一张
+                    # 静止画面）。
+                    #
+                    # ⚠️ **保留一个大兜底**（10 分钟）：``audio_sec`` 万一
+                    # 算错（异常 PCM）⇒ 别冻出一段几小时的静止画面。
+                    pad = max(0, min(pad, int(600 * float(max(1, fps)))))
                     if pad:
                         bgr = last_frame["bgr"]
+                        # ⚠️⚠️⚠️ **基准必须在循环外固定**（2026-11-30 修）——
+                        #
+                        # 原来写的是 ``result.last_pts90 + (k + 1) * frame_dur``
+                        # ⇒ 而 ``result.last_pts90`` 在循环**里**每轮都被
+                        # 覆盖 ⇒ 基准自己往上爬 ⇒ 第 k 帧相对基准的偏移变成
+                        # **三角数** ``frame_dur × (1+2+…+k+1)``，而不是线性的
+                        # ``frame_dur × (k+1)`` ⇒ 帧数一多，PTS 跨度是平方级
+                        # 的 ⇒ **10 分钟的片子能撑成 1:06:22**（实测：
+                        # 450 帧的冻结把末帧从 615 s 推到 3982 s，与实测
+                        # 误差 0.000 s）。
+                        #
+                        # ⇒ 现在基准固定 ⇒ PTS 严格线性 ⇒ 冻结多少帧就补
+                        #   多少秒。
+                        base_pts90 = result.last_pts90
                         for k in range(pad):
-                            pts90 = result.last_pts90 + (k + 1) * frame_dur
+                            pts90 = base_pts90 + (k + 1) * frame_dur
                             pkt = enc.encode(bgr)
                             if pkt.data:
                                 _mux_video(outc, vs, pkt.data, pts90, frame_dur)
