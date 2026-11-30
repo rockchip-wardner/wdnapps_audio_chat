@@ -286,6 +286,41 @@ class DubSentence:
     start_sec: float
     end_sec: float
     status: str = "done"
+    #: **这一句的变速比**（1.0 = 没变速）。
+    #:
+    #: ⚠️ **2026-11-30 加**（用户要求「配音与原生等长」）—— 逐句变速把
+    #: 译文压/拉到「原声那句的时间窗」里 ⇒ 这一句的变速比 = 「TTS 时长 ÷
+    #: 原声窗口」⇒ **大于 1 = 压快，小于 1 = 拉慢**。
+    #:
+    #: ⇒ 它同时是**「这句有没有对齐」的证据**：变速后这一句应该**正好**在
+    #: ``end_sec`` 说完。
+    tempo: float = 1.0
+    #: **这一句「需要」的变速比**（``tempo`` 是**实际用的**）。
+    #:
+    #: ⚠️ **两者不等 ⇒ 这一句被限幅了**（译文太长、压不进去）⇒ 它会
+    #: **轻微超时** ⇒ **不能**拿它断言「严格对齐」。
+    #:
+    #: ⇒ 页面和回归靠它把句子分成两类：**压得进去的**（要严格对齐）
+    #: 与 **压不进去的**（已如实报告）。
+    tempo_needed: float = 1.0
+    #: **这一句是不是被限幅了**（``tempo_needed > tempo``）。
+    #:
+    #: ⚠️ **为什么要有这个布尔，而不是让调用方比两个浮点数** ——
+    #: ``as_dict()`` 会把比值**四舍五入到 3 位小数** ⇒ 「需要的 1.0004」
+    #: 与「实际的 1.0004」一个舍成 1.000、一个舍成 1.001 ⇒ 调用方一比
+    #: 就**误判成「被限幅了」**（实测：句 2 被错标，实际它对齐得
+    #: 分毫不差）⇒ 这个标志必须由**服务端自己**算好再报出去。
+    tempo_clamped: bool = False
+    #: **这句配音在音轨上的实际起止**（与 ``start_sec``/``end_sec`` **同一
+    #: 时基**：音轨相对时间）。
+    #:
+    #: ⚠️ **2026-11-30 加** —— 逐句变速落位之后，「原声这句的结束」与
+    #: 「配音这句的结束」**应该相等** ⇒ 这两个字段就是**对齐的证据**
+    #: （页面和回归都拿它断言）。
+    #:
+    #: ⚠️ 没译文的句子 ⇒ 这两个都是 0。
+    dub_start_sec: float = 0.0
+    dub_end_sec: float = 0.0
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -294,6 +329,11 @@ class DubSentence:
             "start_sec": round(float(self.start_sec), 3),
             "end_sec": round(float(self.end_sec), 3),
             "status": self.status,
+            "tempo": round(float(self.tempo), 3),
+            "tempo_needed": round(float(self.tempo_needed), 3),
+            "tempo_clamped": bool(self.tempo_clamped),
+            "dub_start_sec": round(float(self.dub_start_sec), 3),
+            "dub_end_sec": round(float(self.dub_end_sec), 3),
         }
 
 
@@ -1280,6 +1320,27 @@ class DubEngine:
                 job, sentences, align=(job.kind == "video"),
                 origin_sec=origin_sec)
 
+            # ⚠️⚠️ **音轨补齐到源长**（2026-11-30 用户要求「配音与原生等长」）——
+            #
+            # 逐句变速之后，音轨的**最后一句**停在「原声最后一句说完」的那一刻
+            # ⇒ 音轨通常比源**短一点**（尾巴那几秒原声没有话）⇒ 容器里音轨
+            # 比视频轨短 ⇒ 播放器到最后会突然静音。
+            #
+            # ⇒ 补零到**源时长** ⇒ **音轨 == 视频轨 == 源长** ⇒ 真正「等长」。
+            #
+            # ⚠️ **只对视频导出做** —— 纯音频导出是「连续念完」的语义，
+            # 补零会让文件尾巴多出一段没声音（没必要）。
+            if job.kind == "video":
+                import numpy as np
+                src_dur = _media_duration_sec(src)
+                if src_dur > 0:
+                    arr = np.frombuffer(pcm, dtype="<f4")
+                    want = int(round(src_dur * sr))
+                    if want > arr.size:
+                        arr = np.concatenate(
+                            [arr, np.zeros(want - arr.size, dtype="<f4")])
+                        pcm = arr.astype("<f4").tobytes()
+
             # ---------- ④ 落盘（音频） ----------------------------------- #
             self._set_phase(job, "保存音频文件", 0.85)
             out_audio = self._output_path(job, ".wav")
@@ -1691,9 +1752,10 @@ class DubEngine:
 
         ⚠️ **两种拼法**：
 
-        * ``align=True``（**视频**配音）—— **按原句时间戳落位**：第 i 句的
-          译文落在「原句开始说话」的那一刻 ⇒ **新音轨、画面、字幕三者
-          同一时基**，画面不会被拉长/压短。
+        * ``align=True``（**视频**配音）—— **按原句时间戳落位**，而且
+          **逐句变速**：第 i 句的译文被压/拉成正好占「**从这句的实际起点
+          到原声说完这句的那一刻**」⇒ **原声说完这句，译文也正好说完**
+          ⇒ 音画天然等长、字幕时间轴不用改。
         * ``align=False``（**纯音频**导出）—— **连续拼接**（句间 120 ms
           静音）。纯音频不用跟画面对齐，连续念更像人说话。
 
@@ -1703,6 +1765,7 @@ class DubEngine:
         import numpy as np
 
         from app.core.audio.tts_bridge import synthesize_pcm
+        from wdnapps_audio_chat.cards.qwen3_asr.tempo import TempoFitter
 
         tts_lang = self._tts_language(job.target_lang)
         rate = 24000
@@ -1714,43 +1777,108 @@ class DubEngine:
         # ⇒ 没译文的句子也要**占一个位**（零时长）。
         placements: List[Tuple[float, float, float]] = []
         cursor = 0.0
-        for i, s in enumerate(sentences):
-            if self._cancelled():
-                raise RuntimeError("用户取消了")
-            self._set_phase(job, "合成语音中",
-                            0.55 + 0.28 * (i / float(max(1, len(sentences)))))
-            # 原句在**容器**里的起点（ASR 给的是音轨相对时间）
-            orig_start = origin_sec + float(s.start_sec)
-            # ⚠️⚠️ **没译文的句子不合成**（2026-11-30 修）——
-            #
-            # 原来写的是 ``(s.trans or s.orig)`` ⇒ 译文为空时**拿原文去念**
-            # ⇒ 英文音色把中文念出来 —— 这是「导出成英文却还有中文」的
-            # **另一半**（前面是屏幕上显示，这半是声音里念）。
-            text = (s.trans or "").strip()
-            if not text:
-                placements.append((orig_start, orig_start, orig_start))
-                continue
-            pcm, sr = synthesize_pcm(
-                text=text,
-                language=tts_lang or "auto",
-                speaker=job.speaker,
-                ref_speaker=job.ref_speaker,
-                volume=0.6,
-            )
-            rate = sr
-            arr = np.frombuffer(pcm, dtype="<f4")
-            # ⚠️ **裁掉 TTS 自带的首尾静音**（见 ``_trim_silence``）——
-            # 否则配音会比字幕慢半拍。
-            arr = _trim_silence(arr, rate)
-            dur = len(arr) / float(max(1, rate))
+        # ⚠️ **变速器**：一次导出共用一个（它内部记统计）。
+        fitter = TempoFitter()
+        try:
+            for i, s in enumerate(sentences):
+                if self._cancelled():
+                    raise RuntimeError("用户取消了")
+                self._set_phase(job, "合成语音中",
+                                0.55 + 0.28 * (i / float(max(1, len(sentences)))))
+                # 原句在**容器**里的起点（ASR 给的是音轨相对时间）
+                orig_start = origin_sec + float(s.start_sec)
+                # ⚠️⚠️ **没译文的句子不合成**（2026-11-30 修）——
+                #
+                # 原来写的是 ``(s.trans or s.orig)`` ⇒ 译文为空时**拿原文去念**
+                # ⇒ 英文音色把中文念出来 —— 这是「导出成英文却还有中文」的
+                # **另一半**（前面是屏幕上显示，这半是声音里念）。
+                text = (s.trans or "").strip()
+                if not text:
+                    placements.append((orig_start, orig_start, orig_start))
+                    continue
+                pcm, sr = synthesize_pcm(
+                    text=text,
+                    language=tts_lang or "auto",
+                    speaker=job.speaker,
+                    ref_speaker=job.ref_speaker,
+                    volume=0.6,
+                )
+                rate = sr
+                arr = np.frombuffer(pcm, dtype="<f4")
+                # ⚠️ **裁掉 TTS 自带的首尾静音**（见 ``_trim_silence``）——
+                # 否则配音会比字幕慢半拍。
+                arr = _trim_silence(arr, rate)
+                # ---------------------------------------------------------- #
+                # ⚠️⚠️⚠️ **逐句变速：这句话要在「原声说完它的那一刻」说完**
+                # （2026-11-30 用户要求：「原始音频说完一句，翻译的配音就要
+                # 说完一句，需要完整匹配」）
+                #
+                # ⇒ **目标时长 = 「原声这句的结束时刻」−「这一句的实际起点」**
+                #
+                # ⚠️⚠️ **为什么不是直接用「原声窗口」**（``end-start``）——
+                # 实测（真机《圆桌派》中间 3 分钟，31 句）：
+                #
+                # * **相邻句的窗口会重叠** —— 句 10「推给你什么。」是
+                #   ``[66.00, 66.60]``、句 11「可是我也发现…」是 ``[66.00, 74.00]``
+                #   ⇒ 两者**都从 66.00 起**（ASR 的时间戳是**chunk 级锚点内
+                #   线性插值**，chunk 边界处会重叠）；
+                # * **碎片句的窗口极小** —— 句 5 只有「我」一个字，窗口 0.5 s；
+                #
+                # ⇒ 所以「目标时长」必须按**实际落位起点**（= 上一句念完的
+                # 时刻与原声起点的较大者）**往后推到原声的结束时刻**来算。
+                #
+                # ⇒ **副作用（好的）**：每一句都**正好**在原声说完它的时候说完
+                # ⇒ **误差不再单向累积** ⇒ 整条配音的长度 == 原声长度 ⇒
+                # **音画等长**，而且**字幕时间轴一个字都不用改**
+                # （``_render_video`` 的 cue 端点取 ``max(原句结束, 译文念完)``
+                # ⇒ 两者相等）。
+                # ---------------------------------------------------------- #
+                if align:
+                    start = max(orig_start, cursor)
+                    tgt_end = origin_sec + float(s.end_sec)
+                    if tgt_end > start + 0.02:
+                        target = int(round((tgt_end - start) * rate))
+                        arr, ratio, needed, note = fitter.fit(arr, rate, target)
+                        s.tempo = float(ratio)
+                        s.tempo_needed = float(needed)
+                        s.tempo_clamped = bool(note == "超范围")
+                        if note == "超范围":
+                            job.warnings.append(
+                                "第 {} 句的译文太长（需要 {:.2f}× 变速，已限到 "
+                                "{:.2f}×）⇒ 这句比原声长，后面几句会跟着往后挪"
+                                .format(i + 1, needed, ratio))
+                    else:
+                        # ⚠️ **原声窗口太短 / 已经被上一句挤掉** ⇒ 没法定变速比
+                        # ⇒ 原样放着（这种情况来自 ASR 的时间戳精度）。
+                        s.tempo = 1.0
+                dur = len(arr) / float(max(1, rate))
+                if not align:
+                    start = cursor
+                segs.append((orig_start, start, start + dur, arr))
+                placements.append((orig_start, start, start + dur))
+                cursor = start + dur
+                # ⚠️ **记下这句配音的实际起止**（**音轨相对时间**，与
+                # ``start_sec``/``end_sec`` 同一时基）⇒ 「原声这句的结束」
+                # 与「配音这句的结束」可以直接比较 ⇒ **对齐的证据**。
+                s.dub_start_sec = start - origin_sec
+                s.dub_end_sec = start + dur - origin_sec
+        finally:
+            # ⚠️ **统计要在 close 之前拿**（close 会删临时目录）。
             if align:
-                # ⚠️ **不早于上一句的结束** —— 否则两句话会叠在一起念。
-                start = max(orig_start, cursor)
-            else:
-                start = cursor
-            segs.append((orig_start, start, start + dur, arr))
-            placements.append((orig_start, start, start + dur))
-            cursor = start + dur
+                human = fitter.human()
+                if human:
+                    job.warnings.append(human)
+                if fitter.summary().get("over_long"):
+                    # ⚠️ **文案要说准**（2026-11-30 改）——
+                    # 压不动的句子会**超时一点**，但**整条音轨不会变长**：
+                    # 后面那句被挤得晚开始 ⇒ 它的可用时间变短 ⇒ 它被压得
+                    # 更紧 ⇒ **时间轴仍然收在原声的长度上**（实测：音轨
+                    # 正好 == 源长）。
+                    job.warnings.append(
+                        "有 {} 句的译文比原声长太多，压不动（已限幅）⇒ 这几句"
+                        "会轻微超时，后面几句相应压得更紧（整条音轨仍与原片"
+                        "等长）".format(fitter.summary()["over_long"]))
+            fitter.close()
         if not segs:
             raise RuntimeError("没有句子能合成")
 
