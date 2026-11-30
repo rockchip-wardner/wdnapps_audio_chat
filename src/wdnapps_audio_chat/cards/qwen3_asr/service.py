@@ -915,10 +915,26 @@ def _soft_sentence_end(text: str, limit: int) -> int:
 # 会把挨太近的行**往后挪**（显示上不闪）⇒ 那是**显示**的事；配音的
 # 落位必须跟着**原声**走 ⇒ 后端用**原始**时间，不做那个挪动。
 
-#: 前端 ``static/app.js`` 的 ``CJK_RE`` —— ⚠️ **不含**中文标点
-#: （U+3000-303F 不在里面）⇒ 「，」算**非 CJK** ⇒ 它自己成一个「词」。
-#: ⇒ **别用**本模块的 ``_CJK_CHAR_RE``（那个**含**中文标点，口径不同）。
-_SUB_CJK_RE = re.compile("[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]")
+#: 前端 ``static/app.js`` 的 ``CJK_RE``。
+#:
+#: ⚠️⚠️ **2026-11-30 改口径**：**中文标点也算 CJK**（U+3000-303F 与
+#: U+FF00-FFEF）。
+#:
+#: 为什么：全角标点（U+FF00-FFEF 里的「，。：；！？」）原先**不算** CJK
+#: ⇒ 它们被当成普通字符 ⇒ **被并进相邻的「词」** ⇒ 断行判据（看词的**末尾**）
+#: 因此**看不见**句末标点 ⇒ 出现两类坏行：
+#:
+#: * **该断没断**：``财富黑卡。OK，``（「。」被吞进「。OK，」这个词）；
+#: * **切在词中间**：``所以让我每次要问你们一个问题：你这一年来有什`` /
+#:   ``么新的见地？OK。``（用户报的那两行）—— 因为全角「：」既不在软断点
+#:   集合里、又被吞进词里 ⇒ 一路排到 42 列硬切 ⇒ 切在「什|么」中间。
+#:
+#: ⇒ 现在中文标点**各自成词** ⇒ 句末标点一定能被断行判据看见。
+#:
+#: ⚠️ **别用**本模块的 ``_CJK_CHAR_RE``（那个含 U+3000-303F 但**不含**
+#: U+FF00-FFEF ⇒ 全角标点还是被漏掉 ⇒ 口径不同）。
+_SUB_CJK_RE = re.compile("[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
+                         "　-〿＀-￯]")
 
 #: 前端 ``SUB_MAX_LINE_COLS`` —— 一行最多多少「列」（CJK 占两列）。
 _SUB_MAX_LINE_COLS = 42
@@ -929,7 +945,24 @@ _SUB_MAX_LINE_SEC = 7.0
 #: 前端 ``SUB_HARD_END`` —— 句末标点（后面可带收尾引号）。
 _SUB_HARD_END_RE = re.compile("[.!?。！？…][\"'”’)\\]】」』]*$")
 #: 前端 ``SUB_SOFT_END`` —— 句中标点。
-_SUB_SOFT_END_RE = re.compile("[,;:，；、、]$")
+#:
+#: ⚠️⚠️ **2026-11-30 加了全角「：」**（U+FF1A）—— 用户报的那行
+#: 「所以让我每次要问你们一个问题：…」就是**没有**在「：」处断开才切在
+#: 「什|么」中间的 ⇒ 全角冒号是中文里最常见的停顿点之一，**必须**在集合里。
+_SUB_SOFT_END_RE = re.compile("[,;:，；、：]$")
+
+#: **收尾引号 / 括号** —— 跟在句末标点后面走（``。”`` 里的 ``”``）。
+_SUB_CLOSERS = "\"'”’)]】」』"
+
+#: **只含标点**的词 —— 用来判断「后面那个词是不是光标点」。
+#:
+#: ⚠️ 为什么要这个：按 42 列**硬切**时，句末标点可能正好落在切口后面
+#: ⇒ 那一行会以「要求」结尾、下一行只剩一个「。」⇒ **一行只有一个句号**
+#: ⇒ 难看，而且这一行的译文也是那个孤零零的句号。
+#: ⇒ 硬切时把后面的**纯标点**也带进这一行 ⇒ 宁可超宽，也不把标点甩下去。
+_SUB_PUNCT_ONLY_RE = re.compile(
+    "^[。，、；：？！…—–·「」『』【】（）《》〈〉“”‘’"
+    ",.!?;:\"']+$")
 
 
 def _split_sub_words(text: str) -> List[Dict[str, Any]]:
@@ -961,26 +994,13 @@ def _split_sub_words(text: str) -> List[Dict[str, Any]]:
     return out
 
 
-def _split_sub_lines(text: str, time_at) -> List[Dict[str, Any]]:
-    """按**前端口径**把一段文本切成「字幕行」。
+def _timed_sub_words(words: List[Dict[str, Any]], time_at
+                     ) -> List[Tuple[Dict[str, Any], float, float]]:
+    """给词挂上时间（表内插值）。
 
-    ``time_at`` —— 字符下标 → 音频时间（:meth:`_AsrManager._tr_time_at`）。
     拿不到时间的词**不上屏**（与前端 ``_epochLines`` 同口径：``continue``）。
-
-    返回 ``[{"text":…, "start":…, "end":…}, …]``。
-
-    ⚠️ **一个词都拿不到时间**（没有 chunk 时间戳）⇒ 前端走的是「退化」
-    分支：**整段当一行** ⇒ 这里也返回**同样的一行**（``start``/``end``
-    是 ``None``）⇒ 两边的**行**永远一致。
-
-    ⚠️ **行的边界与前端一致**（这是重点）；**时间**用原始锚点插值出来的
-    ⇒ 与前端**显示**用的时间可能差一个「最短显示时长」的挪动
-    （``_spaceOutLines``）⇒ 那是显示的事，配音落位要跟原声走 ⇒ 不挪。
     """
-    words = _split_sub_words(text or "")
-    if not words:
-        return []
-    timed = []
+    out: List[Tuple[Dict[str, Any], float, float]] = []
     for w in words:
         s = time_at(w["i0"])
         e = time_at(w["i1"])
@@ -988,16 +1008,20 @@ def _split_sub_lines(text: str, time_at) -> List[Dict[str, Any]]:
             continue
         s = float(s)
         e = float(e)
-        timed.append((w, s, e if e >= s else s))
-    if not timed:
-        # ⚠️⚠️ **拿不到时间戳** ⇒ 前端 ``_epochLines`` 走的是「退化」分支：
-        # **整段当一行**（不是切行）⇒ 后端必须**一模一样**，否则
-        # 「导出与画面字幕」在这种素材上又不一致了。
-        #
-        # ⇒ 前端口径 = **一行 = 整段文本**（时间 0/0）。
-        return [{"text": "".join(w["text"] for w in words),
-                 "start": None, "end": None}]
+        out.append((w, s, e if e >= s else s))
+    return out
 
+
+def _fold_sub_lines(timed: List[Tuple[Dict[str, Any], float, float]]
+                    ) -> List[Dict[str, Any]]:
+    """把**带时间的词**折成「字幕行」—— 前端 ``_epochLines`` 的镜像。
+
+    ⚠️ **只在句内折行**（调用方负责切句）⇒ **行不跨句** ⇒ 一行永远是一句
+    的一个片段 ⇒ 「翻译 / 配音的单位 = 句」时，画面上这一行对应的内容是
+    明确的。
+
+    返回 ``[{"text":…, "start":…, "end":…}, …]``。
+    """
     lines: List[Dict[str, Any]] = []
     cur: List[Any] = []
     cols = 0
@@ -1014,22 +1038,160 @@ def _split_sub_lines(text: str, time_at) -> List[Dict[str, Any]]:
         cur = []
         cols = 0
 
-    for w, s, e in timed:
+    def _take_punct_only(j: int) -> int:
+        """把 ``timed[j:]`` 开头那些**纯标点**的词吃进当前行。
+
+        ⇒ 返回吃到的位置（第一个不是纯标点的词的下标）。
+
+        ⚠️ **为什么**：按 42 列**硬切**时，句末标点可能正好落在切口**后面**
+        ⇒ 那一行以「要求」结尾、下一行只剩一个「。」⇒ 一行只有一个句号
+        ⇒ 难看，而且那一行的译文也是那个孤零零的句号。
+        ⇒ 宁可**超宽**，也不把标点甩下去。
+        """
+        while j < len(timed):
+            t = (timed[j][0]["text"] or "").strip()
+            if not t or not _SUB_PUNCT_ONLY_RE.match(t):
+                break
+            cur.append(timed[j])
+            j += 1
+        return j
+
+    i = 0
+    n_words = len(timed)
+    while i < n_words:
+        w, s, e = timed[i]
+        i += 1
         cur.append((w, s, e))
         trim = w["text"].strip()
         # ⚠️ CJK 占**两列**（前端同口径：``trim.length + (CJK_RE.test(trim) ? 1 : 0)``）。
         cols += len(trim) + (1 if _SUB_CJK_RE.search(trim) else 0)
         dur = cur[-1][2] - cur[0][1]
         if _SUB_HARD_END_RE.search(trim):
+            # ⚠️ **收尾引号 / 括号跟着这一行走** —— 「。”」不能被拆到两行。
+            while i < n_words:
+                t = (timed[i][0]["text"] or "").strip()
+                if not t or not all(c in _SUB_CLOSERS for c in t):
+                    break
+                cur.append(timed[i])
+                i += 1
             _flush()
         elif _SUB_SOFT_END_RE.search(trim) and cols >= _SUB_MIN_SOFT_CHARS:
             _flush()
-        elif cols >= _SUB_MAX_LINE_COLS:
-            _flush()
-        elif dur >= _SUB_MAX_LINE_SEC:
+        elif cols >= _SUB_MAX_LINE_COLS or dur >= _SUB_MAX_LINE_SEC:
+            # ⚠️ 硬切 ⇒ 把后面的**纯标点**也带上（宁可超宽，不甩标点）。
+            i = _take_punct_only(i)
             _flush()
     _flush()
     return lines
+
+
+def _split_sub_lines(text: str, time_at) -> List[Dict[str, Any]]:
+    """按**前端口径**把一段文本切成「字幕行」。
+
+    ``time_at`` —— 字符下标 → 音频时间（:meth:`_AsrManager._tr_time_at`）。
+
+    返回 ``[{"text":…, "start":…, "end":…}, …]``。
+
+    ⚠️ **一个词都拿不到时间**（没有 chunk 时间戳）⇒ 前端走的是「退化」
+    分支：**整段当一行** ⇒ 这里也返回**同样的一行**（``start``/``end``
+    是 ``None``）⇒ 两边的**行**永远一致。
+
+    ⚠️ **行的边界与前端一致**（这是重点）；**时间**用原始锚点插值出来的
+    ⇒ 与前端**显示**用的时间可能差一个「最短显示时长」的挪动
+    （``_spaceOutLines``）⇒ 那是显示的事，配音落位要跟原声走 ⇒ 不挪。
+    """
+    words = _split_sub_words(text or "")
+    if not words:
+        return []
+    timed = _timed_sub_words(words, time_at)
+    if not timed:
+        # ⚠️⚠️ **拿不到时间戳** ⇒ 前端 ``_epochLines`` 走的是「退化」分支：
+        # **整段当一行**（不是切行）⇒ 后端必须**一模一样**，否则
+        # 「导出与画面字幕」在这种素材上又不一致了。
+        #
+        # ⇒ 前端口径 = **一行 = 整段文本**（时间 0/0）。
+        return [{"text": "".join(w["text"] for w in words),
+                 "start": None, "end": None}]
+    return _fold_sub_lines(timed)
+
+
+def _split_sub_sentences(text: str, time_at) -> List[Dict[str, Any]]:
+    """把一段文本切成**句**（句 = 翻译 / 配音的语义单元）。
+
+    ⚠️⚠️ **为什么要有「句」这一层**（2026-11-30 用户问「是否完整的句子比较
+    合理」）：
+
+    * **显示**的单位是**行**（要受 42 列 / 7 秒约束）⇒ 行**可以**是句子
+      的一部分；
+    * **翻译 / 配音**的单位必须是**完整的句** ⇒ 模型看到半句只能**猜**
+      （实测：「么新的见地？OK。」⇒ 译文被猜成 "No new ideas?"）⇒
+      TTS 也会念一个断头句。
+
+    ⇒ 三种身份，三个单元：
+
+    ==============  ==============  ==========================
+    身份            单元             谁用
+    ==============  ==============  ==========================
+    显示            **行**（句内折行）  画面字幕 / 烧字幕的排版
+    翻译            **句**            MT 模型
+    配音            **句**            TTS
+    ==============  ==============  ==========================
+
+    ⇒ 真机《圆桌派》10 分钟：按**行**切 ⇒ 98% 的行是完整句或完整意群、
+    **2% 是被 42 列硬切的碎片**（比如「本节目由近视幼老花蔡司有办法的蔡司
+    渐进眼镜」+「赞助播出。」）⇒ 那几行的译文是猜的 ⇒ 正是用户报的
+    「未翻译」。
+
+    切句规则：**句末标点**（。！？… + 收尾引号）⇒ 一个句；没有标点的尾巴
+    ⇒ 最后一个句（不丢）。
+
+    返回 ``[{"text":…, "start":…, "end":…, "lines":[…]}, …]`` ——
+    ``lines`` 是**句内**折出来的显示行（前端 ``_epochLines`` 同口径）。
+    """
+    words = _split_sub_words(text or "")
+    if not words:
+        return []
+    timed = _timed_sub_words(words, time_at)
+    if not timed:
+        # 退化（没有时间戳）⇒ 整段当一句、也是一行。
+        whole = "".join(w["text"] for w in words)
+        return [{"text": whole, "start": None, "end": None,
+                 "lines": [{"text": whole, "start": None, "end": None}]}]
+
+    # ---- 切句 ---------------------------------------------------------- #
+    sents: List[List[Any]] = []
+    cur: List[Any] = []
+    i = 0
+    n_words = len(timed)
+    while i < n_words:
+        w, s, e = timed[i]
+        i += 1
+        cur.append((w, s, e))
+        trim = w["text"].strip()
+        if _SUB_HARD_END_RE.search(trim):
+            # ⚠️ 收尾引号 / 括号跟着这一句走。
+            while i < n_words:
+                t = (timed[i][0]["text"] or "").strip()
+                if not t or not all(c in _SUB_CLOSERS for c in t):
+                    break
+                cur.append(timed[i])
+                i += 1
+            sents.append(cur)
+            cur = []
+    if cur:
+        sents.append(cur)
+
+    out: List[Dict[str, Any]] = []
+    for sent in sents:
+        stext = "".join(c[0]["text"] for c in sent)
+        out.append({
+            "text": stext,
+            "start": sent[0][1],
+            "end": sent[-1][2],
+            # ⚠️ **句内折行** ⇒ 行不跨句。
+            "lines": _fold_sub_lines(sent),
+        })
+    return out
 
 
 class _SentenceSplitter:
@@ -1524,9 +1686,10 @@ class _AsrManager:
         self._tr_ctx: Optional[Dict[str, Any]] = None
         #: **「后端切行」模式**下的**行序号**（跨段递增 ⇒ 同一批里唯一）。
         #:
-        #: ⚠️ 只有配音导出那一批用（``_tr_ctx["backend_lines"]``）——
-        #: 导出的翻译单位是**行**（见 :meth:`_AsrManager._emit_backend_lines`）。
-        self._tr_line_seq: int = 0
+        #: ⚠️ 只有「后端切句」模式用（``_tr_ctx["backend_sentences"]``）——
+        #: 导出的翻译单位是**句**（见
+        #: :meth:`_AsrManager._emit_backend_sentences`）。
+        self._tr_sent_seq: int = 0
         #: **本轮新增的句子**（切句器的产出）—— 随 round 帧发给前端。
         #:
         #: 前端的结果框按「一句一句」排版（原文 + 译文成对）⇒ 它需要知道
@@ -2265,20 +2428,31 @@ class _AsrManager:
             _LOG.debug("文件路径送去翻译失败（best-effort）: %s", exc)
             return False
 
-    def _emit_backend_lines(self) -> int:
-        """把当前 epoch 的最终文本切成**字幕行**并逐行送去翻译。
+    def _emit_backend_sentences(self) -> int:
+        """把当前 epoch 的最终文本切成**句**并逐句送去翻译。
 
-        只有**配音导出**那一批会走这里（``_tr_ctx["backend_lines"]``）。
+        只有**「后端切句」模式**会走这里（``_tr_ctx["backend_sentences"]``）。
 
-        ⚠️ **为什么在「段尾」才切**：字幕行要按**前端口径**断在
-        「句末标点 / 子句标点(≥10 列) / 42 列 / 7 秒」上 ⇒ 需要**这一段
-        的最终文本**（边长边切会切出半行）⇒ 而这一段的最终文本在段尾
-        才定下来（``_sent_flush`` 的两个调用点都是段尾）。
+        ⚠️ **为什么翻译的单位是「句」而不是「行」**（2026-11-30）：
+
+        * **显示**的单位是**行**（42 列 / 7 秒的约束）⇒ 行**可以**是句子
+          的一部分；
+        * **翻译 / 配音**的单位必须是**完整的句** ⇒ 模型看到半句只能**猜**
+          （实测：「么新的见地？OK。」⇒ 译文被猜成 "No new ideas?"），
+          TTS 也会念一个断头句。
+
+        ⇒ 翻译按**句**走 ⇒ 每句都是完整的话 ⇒ 译文准、配音自然。
+        ⇒ 显示仍然是**行**（见 :func:`_split_sub_sentences` 的 ``lines``）⇒
+        画面上的分行不受影响。
+
+        ⚠️ **为什么在「段尾」才切**：句要断在句末标点上 ⇒ 需要**这一段的
+        最终文本**（边长边切会切出半句）⇒ 而这一段的最终文本在段尾才定下来
+        （``_sent_flush`` 的两个调用点都是段尾）。
 
         ⚠️ **时间用原始锚点**（``_tr_time_at``）⇒ 配音落位跟着原声走
         ⇒ 不做前端那个「最短显示时长」的挪动（那是显示的事）。
 
-        返回送出去的行数。
+        返回送出去的句数。
         """
         ctx = self._tr_ctx
         if not ctx:
@@ -2288,19 +2462,19 @@ class _AsrManager:
         if not text.strip():
             return 0
         try:
-            lines = _split_sub_lines(text, self._tr_time_at)
-        except Exception as exc:  # noqa: BLE001 — 切行是 best-effort
-            _LOG.warning("切字幕行失败（best-effort）: %s", exc)
+            sents = _split_sub_sentences(text, self._tr_time_at)
+        except Exception as exc:  # noqa: BLE001 — 切句是 best-effort
+            _LOG.warning("切句失败（best-effort）: %s", exc)
             return 0
         n = 0
-        for ln in lines:
+        for sent in sents:
             with self._lock:
-                seq = self._tr_line_seq
-                self._tr_line_seq += 1
-            if self._tr_emit(ln["text"], seq,
-                             start_sec=ln["start"], end_sec=ln["end"]):
+                seq = self._tr_sent_seq
+                self._tr_sent_seq += 1
+            if self._tr_emit(sent["text"], seq,
+                             start_sec=sent["start"], end_sec=sent["end"]):
                 n += 1
-        _LOG.info("asr: 本段切成 %d 行送去翻译（共 %d 行）", len(lines), n)
+        _LOG.info("asr: 本段切成 %d 句送去翻译（共 %d 句）", len(sents), n)
         return n
 
     def _sent_flush(self) -> None:
@@ -2320,9 +2494,9 @@ class _AsrManager:
                 return
         # ⚠️⚠️ **「后端切行」模式**（配音导出）⇒ 这一段的**行**在这里切出来
         # （段尾 = 文本已定）⇒ 而不是逐句切。
-        if (self._tr_ctx or {}).get("backend_lines"):
+        if (self._tr_ctx or {}).get("backend_sentences"):
             try:
-                self._emit_backend_lines()
+                self._emit_backend_sentences()
             except Exception as exc:  # noqa: BLE001 — 切行是 best-effort
                 _LOG.warning("导出切行失败（best-effort）: %s", exc)
             return
@@ -2601,20 +2775,21 @@ class _AsrManager:
                     "loop": loop,
                     # ⚠️ **这一批要翻成的语言**（配音导出显式指定）
                     "target_lang": str(target_lang or ""),
-                    # ⚠️⚠️ **「后端切行」模式**（2026-11-30）——
-                    # 配音导出要烧的字幕**就是行** ⇒ 翻译的单位也必须是行
-                    # （否则导出会把卡片的 296 行合成 170 句 ⇒ 分行不一致
-                    # ＋ 合成后的大单元让模型复读 ⇒ 那句没译文）。
+                    # ⚠️⚠️ **「后端切句」模式**（2026-11-30）——
+                    # 配音导出要烧的字幕**就是行** ⇒ 但**翻译 / 配音的单位
+                    # 必须是句**（完整的话 ⇒ 模型不猜、TTS 不念断头句）。
                     #
-                    # ⇒ ``"backend_line"`` ⇒ **后端自己**按前端口径切行、
-                    # 自己逐行送翻译（不走前端的 ``/translate/line``）。
-                    "backend_lines": tr_mode == "backend_line",
+                    # ⇒ ``"backend_sentence"`` ⇒ **后端自己**在段尾按句末
+                    # 标点切句、自己逐句送翻译（不走前端的 ``/translate/line``）。
+                    # ⇒ 画面上的**行**仍然由前端自己折（句内折行）⇒ 两边
+                    # 的行一致、句也一致。
+                    "backend_sentences": tr_mode == "backend_sentence",
                 }
             # 新的一段 ⇒ 时间表归零（段内坐标）
             self._tr_time_reset()
-            # 新的一次识别 ⇒ 行序号归零（同一批里唯一 ⇒ 跨段递增）
+            # 新的一次识别 ⇒ 句序号归零（同一批里唯一 ⇒ 跨段递增）
             with self._lock:
-                self._tr_line_seq = 0
+                self._tr_sent_seq = 0
 
         self._broadcast({"type": "state", "state": self.snapshot()})
         threading.Thread(
@@ -3516,11 +3691,13 @@ class _AsrManager:
         with self._lock:
             self._sent_committed = pub_text
         try:
-            # ⚠️⚠️ **「后端切行」模式**（配音导出）⇒ **不**走句子级切句 ——
-            # 导出要烧的字幕**就是行** ⇒ 翻译的单位必须是行 ⇒ 句级译文会
-            # 跟行级译文**同时**挂在同一行上（两套口径）。
-            # ⇒ 这一批的行在**段尾**统一切（见 :meth:`_emit_backend_lines`）。
-            if not (self._tr_ctx or {}).get("backend_lines"):
+            # ⚠️⚠️ **「后端切句」模式**（配音导出）⇒ **不**走流式切句 ——
+            # 这一批的句在**段尾**统一切（见
+            # :meth:`_AsrManager._emit_backend_sentences`）⇒ 翻译 / 配音的
+            # 单位是**完整的句**。
+            # ⇒ 走流式切句的话，句级译文会跟段尾的句级译文**同时**挂在同一
+            #    批上（两套口径）。
+            if not (self._tr_ctx or {}).get("backend_sentences"):
                 self._splitter.feed(pub_text, self._sent_emit)
         except Exception as exc:  # noqa: BLE001 — 切句是 best-effort
             _LOG.debug("文件路径切句失败（best-effort）: %s", exc)

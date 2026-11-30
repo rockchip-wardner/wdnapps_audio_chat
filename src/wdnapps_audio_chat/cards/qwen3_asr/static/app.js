@@ -321,13 +321,48 @@
   const SUB_SHOW_RANGE_HEAD_SEC = 0.2;
   const SUB_SHOW_RANGE_TAIL_SEC = 1.5;
 
-  /** CJK（含日文假名 / 韩文）—— 逐字点亮，不按空格切。 */
-  const CJK_RE = /[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]/;
+  /**
+   * CJK（含日文假名 / 韩文 / **中文标点**）—— 逐字点亮，不按空格切。
+   *
+   * ⚠️⚠️ **2026-11-30 改口径**：**中文标点也算 CJK**
+   * （U+3000-303F 与 U+FF00-FFEF）。
+   *
+   * 为什么：全角标点（U+FF00-FFEF 里的「，。：；！？」）原先**不算** CJK
+   * ⇒ 它们被当成普通字符 ⇒ **被并进相邻的「词」** ⇒ 断行判据（看词的
+   * **末尾**）因此**看不见**句末标点 ⇒ 两类坏行：
+   *
+   *   * **该断没断**：``财富黑卡。OK，``（「。」被吞进「。OK，」这个词）；
+   *   * **切在词中间**：``所以让我每次要问你们一个问题：你这一年来有什`` /
+   *     ``么新的见地？OK。``（用户报的那两行）—— 全角「：」既不在软断点
+   *     集合里、又被吞进词里 ⇒ 一路排到 42 列硬切 ⇒ 切在「什|么」中间。
+   *
+   * ⇒ 现在中文标点**各自成词** ⇒ 句末标点一定能被断行判据看见。
+   */
+  const CJK_RE = /[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯　-〿＀-￯]/;
 
   /** 句末标点：断句。 */
   const SUB_HARD_END = /[.!?。！？…]["'”’)\]】」』]*$/;
-  /** 句中标点：够长就断句。 */
-  const SUB_SOFT_END = /[,;:，；、、]$/;
+  /**
+   * 句中标点：够长就断句。
+   *
+   * ⚠️ **2026-11-30 加了全角「：」**（U+FF1A）—— 用户报的那行就是**没有**
+   * 在「：」处断开才切在「什|么」中间的 ⇒ 全角冒号是中文里最常见的停顿
+   * 点之一，**必须**在集合里。
+   */
+  const SUB_SOFT_END = /[,;:，；、：]$/;
+
+  /** **收尾引号 / 括号** —— 跟在句末标点后面走（「。”」里的「」）。 */
+  const SUB_CLOSERS = "\"'”’)]】」』";
+
+  /**
+   * **只含标点**的词 —— 「后面那个词是不是光标点」。
+   *
+   * ⚠️ 为什么要这个：按 42 列**硬切**时，句末标点可能正好落在切口**后面**
+   * ⇒ 那一行以「要求」结尾、下一行只剩一个「。」⇒ 一行只有一个句号
+   * ⇒ 难看，而且那一行的译文也是那个孤零零的句号。
+   * ⇒ 硬切时把后面的**纯标点**也带进这一行 ⇒ 宁可超宽，也不把标点甩下去。
+   */
+  const SUB_PUNCT_ONLY_RE = /^[。，、；：？！…—–·「」『』【】（）《》〈〉“”‘’,.!?;:"']+$/;
 
   /* ------------------------------------------------------------------ *
    * 节奏字幕的两个小工具
@@ -1530,6 +1565,12 @@ const Qwen3Asr = {
       fd.append("append", "true");
       // ⚠️ **翻译的单位**要跟第一次一致（见 ``start()``）—— 不然这一段
       // 会跑句子级翻译 ⇒ 同一批里两种译文混在一起。
+      // ⚠️ **视频来源 = 行级翻译**（前端逐行要 ⇒ **及时**、失败可重试）
+      //    ⇒ 翻译的单位是**行**（而行的内容是**句内折行** ⇒ 至少是完整
+      //    意群，见 :meth:`_epochLines`）。
+      //
+      // ⚠️ **配音导出**走的是**句级**（后端切句 ⇒ 离线 ⇒ 不用赶时间）
+      //    ⇒ 那边每句都是完整的话 ⇒ 译文最准。
       if (this._trMode === "line") fd.append("translate_mode", "line");
       const r = await fetch(API_PREFIX + "/qwen3-asr/transcribe", {
         method: "POST", body: fd,
@@ -1687,15 +1728,44 @@ const Qwen3Asr = {
   },
 
   /**
+   * 一个 epoch 的**最终文本** = 最后一个非空 ``committed``（段内只增不减）。
+   *
+   * ⚠️ **倒着扫** —— 绝大多数情况下最后一帧就有 committed ⇒ O(1)；
+   * 这个函数每帧（rAF）都要调 ⇒ 不能正着扫一遍。
+   */
+  _epochFinalText(ep) {
+    for (let i = ep.length - 1; i >= 0; i--) {
+      if (ep[i].committed) return ep[i].committed;
+    }
+    return "";
+  },
+
+  /**
    * 一个 epoch 的字幕行。
    *
-   * 先把最终文本切成词、给每个词算出时间，再按 YouTube 的习惯分行：
-   * 句末标点必断、句中标点够长就断、太长或太长时段也断。
+   * ⚠️⚠️ **2026-11-30：先切句，句内再折行**（原来只有「折行」）。
+   *
+   * 为什么：字幕的**显示单位是行**（42 列 / 7 秒的约束 ⇒ 行**可以**是
+   * 句子的一部分），而**翻译 / 配音的单位必须是完整的句** ⇒ 三种身份、
+   * 三个单元（见 ``docs/DUB_EXPORT_LINE_ALIGNMENT_REPORT.md``）：
+   *
+   *   ==========  ==============  ==========================
+   *   身份        单元             谁用
+   *   ==========  ==============  ==========================
+   *   显示        **行**（句内折行）  画面字幕 / 烧字幕的排版
+   *   翻译        **句**            MT 模型
+   *   配音        **句**            TTS
+   *   ==========  ==============  ==========================
+   *
+   * ⇒ **行不跨句** ⇒ 一行永远是一句的一个片段 ⇒ 挂在它下面的译文不会
+   * 「张冠李戴」。
+   *
+   * 折行规则（YouTube 的习惯）：句末标点必断、句中标点够长就断、太长或
+   * 太长时段也断。
    */
   _epochLines(ep, epochIndex) {
     // 这个 epoch 的最终文本 = 最后一个非空 committed（段内只增不减）
-    let finalText = "";
-    for (const f of ep) if (f.committed) finalText = f.committed;
+    const finalText = this._epochFinalText(ep);
     if (!finalText.trim()) return [];
     const table = this._epochTable(ep);
     if (!table) {
@@ -1721,41 +1791,87 @@ const Qwen3Asr = {
     if (!timed.length) return [];
 
     const lines = [];
-    let cur = [];
-    let cols = 0;
-    const flush = () => {
-      if (!cur.length) return;
-      lines.push({
-        // id = 这行的**内容指纹**：行号 + 词数 + 首尾时间 + **文本**。
-        //
-        // ⚠️ 文本必须进 id：还在长的那个 epoch 里，模型可能给某个词
-        // **补上标点或空格**（词数不变、时间也不变）—— 只拿「词数 +
-        // 起始时间」判不出内容变了 → 那一行会永远停在旧文本上
-        // （实测：转写框里少了一个空格，画面字幕也是旧的那一版）。
-        // 「画面字幕」和「文字转写框」都靠这个 id 判断「要不要重建」，
-        // 指纹不准就等于两边显示的不是同一份内容。
-        id: epochIndex + ":" + lines.length + ":" + cur.length + ":"
-            + cur[0].start.toFixed(3) + ":"
-            + cur[cur.length - 1].end.toFixed(3) + ":"
-            + cur.map((w) => w.text).join(""),
-        words: cur,
-        start: cur[0].start,
-        end: cur[cur.length - 1].end,
-      });
-      cur = [];
-      cols = 0;
+
+    /**
+     * 折**一句**里的行（句内折行 ⇒ 行不跨句）。
+     *
+     * ⚠️ 与后端 ``service.py::_fold_sub_lines`` **同口径** ⇒ 两边切出来
+     * 的行必须**逐行相等**（回归：``scripts/verify_sub_line_split.py``）。
+     */
+    const foldSentence = (sent) => {
+      let cur = [];
+      let cols = 0;
+      const flush = () => {
+        if (!cur.length) return;
+        lines.push({
+          // id = 这行的**内容指纹**：行号 + 词数 + 首尾时间 + **文本**。
+          //
+          // ⚠️ 文本必须进 id：还在长的那个 epoch 里，模型可能给某个词
+          // **补上标点或空格**（词数不变、时间也不变）—— 只拿「词数 +
+          // 起始时间」判不出内容变了 → 那一行会永远停在旧文本上
+          // （实测：转写框里少了一个空格，画面字幕也是旧的那一版）。
+          // 「画面字幕」和「文字转写框」都靠这个 id 判断「要不要重建」，
+          // 指纹不准就等于两边显示的不是同一份内容。
+          id: epochIndex + ":" + lines.length + ":" + cur.length + ":"
+              + cur[0].start.toFixed(3) + ":"
+              + cur[cur.length - 1].end.toFixed(3) + ":"
+              + cur.map((w) => w.text).join(""),
+          words: cur,
+          start: cur[0].start,
+          end: cur[cur.length - 1].end,
+        });
+        cur = [];
+        cols = 0;
+      };
+      for (let k = 0; k < sent.length; k++) {
+        const w = sent[k];
+        cur.push(w);
+        const trim = w.text.trim();
+        cols += trim.length + (CJK_RE.test(trim) ? 1 : 0);   // CJK 占两列
+        const dur = cur[cur.length - 1].end - cur[0].start;
+        if (SUB_HARD_END.test(trim)) {
+          // ⚠️ **收尾引号 / 括号跟着这一行走** —— 「。”」不能被拆到两行。
+          while (k + 1 < sent.length) {
+            const t = (sent[k + 1].text || "").trim();
+            if (!t || !Array.from(t).every((c) => SUB_CLOSERS.indexOf(c) >= 0)) break;
+            cur.push(sent[++k]);
+          }
+          flush();
+        } else if (SUB_SOFT_END.test(trim) && cols >= SUB_MIN_SOFT_CHARS) {
+          flush();
+        } else if (cols >= SUB_MAX_LINE_COLS || dur >= SUB_MAX_LINE_SEC) {
+          // ⚠️ 硬切 ⇒ 把后面的**纯标点**也带上（宁可超宽，不甩标点）。
+          while (k + 1 < sent.length) {
+            const t = (sent[k + 1].text || "").trim();
+            if (!t || !SUB_PUNCT_ONLY_RE.test(t)) break;
+            cur.push(sent[++k]);
+          }
+          flush();
+        }
+      }
+      flush();
     };
-    for (const w of timed) {
-      cur.push(w);
-      const trim = w.text.trim();
-      cols += trim.length + (CJK_RE.test(trim) ? 1 : 0);   // CJK 占两列
-      const dur = cur[cur.length - 1].end - cur[0].start;
-      if (SUB_HARD_END.test(trim)) flush();
-      else if (SUB_SOFT_END.test(trim) && cols >= SUB_MIN_SOFT_CHARS) flush();
-      else if (cols >= SUB_MAX_LINE_COLS) flush();
-      else if (dur >= SUB_MAX_LINE_SEC) flush();
+
+    // ⚠️⚠️ **先切句** —— 句 = 完整的语义单元（翻译 / 配音的单位）。
+    //
+    // 切点：**句末标点**（+ 收尾引号）⇒ 与后端
+    // ``service.py::_split_sub_sentences`` **同口径**。
+    let i = 0;
+    while (i < timed.length) {
+      let j = i;
+      while (j < timed.length && !SUB_HARD_END.test(timed[j].text.trim())) j++;
+      let end = j;
+      if (end < timed.length) {
+        end++;                                  // 句末标点本身
+        while (end < timed.length) {           // 收尾引号 / 括号
+          const t = (timed[end].text || "").trim();
+          if (!t || !Array.from(t).every((c) => SUB_CLOSERS.indexOf(c) >= 0)) break;
+          end++;
+        }
+      }
+      foldSentence(timed.slice(i, end));
+      i = end;
     }
-    flush();
     this._spaceOutLines(lines);
     return lines;
   },
@@ -1820,8 +1936,20 @@ const Qwen3Asr = {
     for (const o of order) {
       const ep = o.ep;
       let hit = cache[o.i];
-      if (!hit || hit.key !== ep.length) {
-        hit = { key: ep.length, lines: this._epochLines(ep, o.i) };
+      // ⚠️⚠️ **缓存键必须含「这一段的最终文本」** —— 不能只看**帧数**。
+      //
+      // 为什么：模型会在**帧数不变**的情况下**改词**（补标点、改字）⇒
+      // 而改标点会**改变行的结构**（原来按「整个 epoch 的文本」折行，现在
+      // 按「句」折行 ⇒ 句末标点一出现，行就重新分了）⇒ 只用帧数当键 ⇒
+      // 命中**旧的那一版行** ⇒ **那一段的字幕停在旧文本上** ⇒ 拖动之后
+      // 播放头附近**一行都没有**（实测：真机 seek 回归「追上之后字幕恢复」
+      // 红了 ⇒ 二分定位到这一行）。
+      //
+      // ⇒ 键 = 帧数 + **最终文本** ⇒ 文本一改就重算 ⇒ 永远是最新那版。
+      const textKey = this._epochFinalText(ep);
+      if (!hit || hit.key !== ep.length || hit.text !== textKey) {
+        hit = { key: ep.length, text: textKey,
+                lines: this._epochLines(ep, o.i) };
         cache[o.i] = hit;
       }
       for (const ln of hit.lines) {
@@ -4879,6 +5007,14 @@ const Qwen3Asr = {
       // ⚠️ **翻译的单位** —— 视频 ⇒ **逐行**（前端逐行来要译文，译文
       // 跟那一行走 ⇒ 节奏和字幕一致）；音频文件 ⇒ 逐句（没有字幕行，
       // 译文只出现在「译文面板」里）。
+      // ⚠️ **视频来源 = 「后端切句」** ⇒ 译文由后端按**句**送来
+      //    （前端不逐行要 ⇒ 不用猜 ⇒ 刷新后也还在）。
+      // ⚠️ **视频来源 = 行级翻译**（前端逐行要 ⇒ **及时**、失败可重试）
+      //    ⇒ 翻译的单位是**行**（而行的内容是**句内折行** ⇒ 至少是完整
+      //    意群，见 :meth:`_epochLines`）。
+      //
+      // ⚠️ **配音导出**走的是**句级**（后端切句 ⇒ 离线 ⇒ 不用赶时间）
+      //    ⇒ 那边每句都是完整的话 ⇒ 译文最准。
       if (this._trMode === "line") fd.append("translate_mode", "line");
       // 不带 online_* 参数 → SDK 用 ONLINE_*_DEFAULT（= C demo 常量）
 
