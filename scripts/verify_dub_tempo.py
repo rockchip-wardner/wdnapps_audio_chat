@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 # coding=utf-8
-"""回归：**配音导出「逐句变速、与原生等长」**（2026-11-30 用户需求）。
+"""回归：**配音导出「全局统一变速、固定节奏、与原生等长」**（2026-11-30）。
 
 需求
 ====
-> 「配音要与原生等长，逐句变速（语速忽快忽慢），
->   请计算原始音频说完一句，翻译的配音就要说完一句，需要完整匹配」
+> 「请还原按照固定的节奏去导出」——用户实测判定**逐句变速**（语速
+> 忽快忽慢，0.48×~3.50×）「**音频变化的没法听**」⇒ 改成**全局统一变速**。
 
-⇒ **判据（就是这句话的字面意思）**：
+⇒ **判据**：
 
-1. 每一句的**配音**必须在「**原声说完这一句的那一刻**」说完
-   ⇒ ``dub_end_sec ≈ end_sec``（每句都差 ≤ 0.05 s）；
-2. 导出的**视频轨长度 == 源视频轨长度**（不是「比源长一截」）；
-3. 导出的**音轨长度 == 源长度**（两条轨等长）；
-4. 每句的**变速比**都记下来了（``tempo``）⇒ 变速确实发生了，
-   而且比值在**可听范围**内（0.4~3.5）。
+1. **固定节奏** —— **所有句子的变速比完全相同**（``tempo`` 一致）；
+2. **与原生等长** —— 导出的**视频轨 == 音轨 == 源长**；
+3. **落位不变** —— 每句仍然**钉在原句的起点**（``dub_start_sec ≈
+   start_sec``），被挤后的句子由 ``drift_sec`` 如实报告；
+4. 变速比在**可听范围**内（0.85~1.35）。
 
 跑法
 ====
@@ -36,7 +35,6 @@ import json
 import ssl
 import sys
 import time
-import urllib.error
 import urllib.request
 import wave
 from pathlib import Path
@@ -71,16 +69,18 @@ def section(title: str) -> None:
 # A. 纯逻辑：变速器本身
 # --------------------------------------------------------------------------- #
 def part_a() -> None:
-    section("A. 纯逻辑：变速器（把一段 PCM 变成指定长度，保音高）")
+    section("A. 纯逻辑：变速器（全局统一比值，保音高）")
     import numpy as np
 
     from wdnapps_audio_chat.cards.qwen3_asr import tempo as tempo_mod
 
-    check("变速模块存在（cards/qwen3_asr/tempo.py）",
-          hasattr(tempo_mod, "TempoFitter"), f"得到 {tempo_mod}")
-    check("变速比区间在 0.4~3.5（碎片句要 2.5~3.0× 才塞得进去）",
-          0.4 <= tempo_mod.TEMPO_MIN <= 0.6
-          and 3.0 <= tempo_mod.TEMPO_MAX <= 4.0,
+    check("变速模块存在且提供 GlobalTempo",
+          hasattr(tempo_mod, "GlobalTempo"), f"得到 {tempo_mod}")
+    check("**不再有逐句拟合器**（TempoFitter 已废弃）",
+          not hasattr(tempo_mod, "TempoFitter"), "")
+    check("变速比区间在 0.85~1.35（超上限就不硬压）",
+          0.8 <= tempo_mod.TEMPO_MIN <= 0.9
+          and 1.3 <= tempo_mod.TEMPO_MAX <= 1.4,
           f"得到 [{tempo_mod.TEMPO_MIN}, {tempo_mod.TEMPO_MAX}]")
 
     sr = 24000
@@ -89,76 +89,144 @@ def part_a() -> None:
     speech = (np.sin(2 * np.pi * 220 * t)
               * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * t))).astype("<f4")
 
-    f = tempo_mod.TempoFitter()
+    g = tempo_mod.GlobalTempo()
     try:
-        # ---- 正常区间：**必须正好**等于目标长度 ----
-        exact_ok = True
+        # ---- 比值 1.0：原样返回（不调 sox） ----
+        g.set_ratio(1.0)
+        out = g.apply(speech, sr)
+        check("比值 1.0 ⇒ 原样返回（不做多余的有损处理）",
+              out.size == speech.size, f"得到 {out.size} vs {speech.size}")
+
+        # ---- 正常区间：长度 ≈ 原长 ÷ 比值（误差 < 0.1 ms） ----
         detail = []
-        for target_sec in (2.0, 1.5, 2.5, 1.8, 3.0):
-            arr2, ratio, needed, note = f.fit(speech, sr, int(sr * target_sec))
-            got = len(arr2) / sr
-            if abs(got - target_sec) > 1e-4:
-                exact_ok = False
-            detail.append("%.2f→%.5f" % (target_sec, got))
-        check("变速后长度**正好**等于目标（误差 < 0.1 ms）", exact_ok,
-              "得到 " + " ".join(detail))
+        ok_len = True
+        for r in (1.21, 1.05, 1.35, 0.9):
+            g.set_ratio(r)
+            out = g.apply(speech, sr)
+            got = out.size / sr
+            want = 3.0 / r
+            if abs(got - want) > 1e-4:
+                ok_len = False
+            detail.append("%.2fx→%.5f(期望%.5f)" % (r, got, want))
+        check("变速后长度 == 原长 ÷ 比值（误差 < 0.1 ms）", ok_len,
+              " ".join(detail))
 
-        # ---- 变速比 = 目标长度的倒数关系 ----
-        arr2, ratio, needed, _n = f.fit(speech, sr, int(sr * 1.5))
-        check("变速比 = 原长 ÷ 目标长（3 s → 1.5 s ⇒ 2.0×）",
-              abs(ratio - 2.0) < 1e-3, f"得到 {ratio}")
-        check("压得进去时「需要的比」==「实际比」",
-              abs(needed - ratio) < 1e-6, f"得到 {needed} vs {ratio}")
+        # ---- 响度不变（sox tempo 只动时间轴，不动增益） ----
+        g.set_ratio(1.21)
+        out = g.apply(speech, sr)
+        peak_in = float(np.max(np.abs(speech)))
+        peak_out = float(np.max(np.abs(out)))
+        rms_in = float(np.sqrt(np.mean((speech.astype("float64") ** 2))))
+        rms_out = float(np.sqrt(np.mean((out.astype("float64") ** 2))))
+        check("变速后**峰值与 RMS 不变**（不削顶、不变响度）",
+              abs(peak_out - peak_in) < peak_in * 0.02
+              and abs(rms_out - rms_in) < rms_in * 0.05,
+              "峰值 %.4f→%.4f / RMS %.4f→%.4f"
+              % (peak_in, peak_out, rms_in, rms_out))
 
-        # ---- 超界：**不许切词**（只补不裁） ----
-        arr2, ratio, needed, note = f.fit(speech, sr, int(sr * 0.8))
-        check("变速比超界时**只补不裁**（不许把句子拦腰切断）",
-              len(arr2) / sr > 0.8 - 1e-6,
-              f"得到 {len(arr2)/sr:.4f} s（目标 0.8 s）")
-        check("超界时给出「超范围」的提示", note == "超范围", f"得到 {note!r}")
-        check("超界时「需要的比」>「实际比」（页面据此知道这句没对齐）",
-              needed > ratio + 1e-6, f"得到 {needed} vs {ratio}")
+        # ---- 限幅：比值超界被夹住 ----
+        g.set_ratio(99.0)
+        check("比值超上限会被夹到上限",
+              abs(g.ratio - tempo_mod.TEMPO_MAX) < 1e-9,
+              f"得到 {g.ratio}")
 
-        # ---- 比值 1.0 不该去调 sox（多余的有损处理） ----
-        arr2, ratio, needed, _n = f.fit(speech, sr, len(speech))
-        check("目标长度 == 原长度 ⇒ 比值 1.0 且不做处理",
-              abs(ratio - 1.0) < 1e-6, f"得到 {ratio}")
+        s = g.summary()
+        check("统计里有比值", "ratio" in s, f"得到 {s}")
+        check("人话摘要不是空的", bool(g.human()), f"得到 {g.human()!r}")
 
-        s = f.summary()
-        check("统计里有比值的最小/最大/中位",
-              all(k in s for k in ("ratio_min", "ratio_max", "ratio_median")),
-              f"得到 {s}")
-        check("人话摘要不是空的", bool(f.human()), f"得到 {f.human()!r}")
+        # ---- union_length：重叠区间只算一次 ----
+        u = tempo_mod.union_length([(0.0, 3.0), (2.0, 5.0), (6.0, 7.0)])
+        check("并集长度不重复计算重叠部分（= 6.0）",
+              abs(u - 6.0) < 1e-9, f"得到 {u}")
     finally:
-        f.close()
+        g.close()
 
 
 # --------------------------------------------------------------------------- #
-# B. 源码级：落位规则
+# B. 纯逻辑：全局比值解算器 + 落位规则
 # --------------------------------------------------------------------------- #
 def part_b() -> None:
-    section("B. 源码级：落位规则必须是「原声说完这句 ⇒ 配音也说完这句」")
-    src = (REPO / "src" / "wdnapps_audio_chat" /
-           "cards" / "qwen3_asr" / "dub.py").read_text(encoding="utf-8")
-    body = src.split("def _synthesize", 1)[-1].split("\n    def ", 1)[0]
+    section("B. 纯逻辑：全局比值解算 + 落位规则")
+    from wdnapps_audio_chat.cards.qwen3_asr.dub import DubEngine
 
-    check("用了变速器（import TempoFitter）",
-          "TempoFitter" in body, "")
-    check("目标时长 = 「原声这句的结束」−「这句的实际起点」",
-          "tgt_end - start" in body or "tgt_end - start" in src,
-          "找不到 tgt_end - start")
-    check("落位仍是「不早于上一句的结束」（不叠音）",
-          "max(orig_start, cursor)" in body, "")
-    check("音轨按源长补齐（音轨 == 视频轨 == 源长）",
-          "_media_duration_sec(src)" in src and "want > arr.size" in src, "")
-    check("句子带 tempo 字段（变速比的证据）",
-          "tempo: float = 1.0" in src, "")
-    check("句子带 dub_end_sec（对齐的证据）",
-          "dub_end_sec: float = 0.0" in src, "")
+    E = DubEngine.__new__(DubEngine)   # 只用静态/纯函数
+
+    def mk(n, gap, slow):
+        """n 句；每句 3 s；句间空隙 gap s；配音比原声慢 slow 倍。"""
+        step = 3.0 + gap
+        return [(i * step, i * step + 3.0, 3.0 * slow, None)
+                for i in range(n)]
+
+    # ---- ① 连续原声 + 慢 21% ⇒ 比值 ≈ 1.21，总长 == 目标，零漂移 ----
+    items = mk(20, 0.0, 1.21)
+    ratio, info = E._plan_global_tempo(items, target_len=60.0)
+    pos, total = E._layout([it[0] for it in items],
+                            [it[2] / ratio for it in items])
+    drift = [p - it[0] for p, it in zip(pos, items)]
+    check("连续原声 + 配音慢 21% ⇒ 解出比值 ≈ 1.21",
+          abs(ratio - 1.21) < 0.02, f"得到 {ratio:.4f}")
+    check("落位总长 == 目标（与原生等长）",
+          abs(total - 60.0) <= 0.05, f"得到 {total:.4f} s")
+    check("零漂移（每句都钉在原句起点）",
+          max(abs(d) for d in drift) <= 0.02,
+          f"最大 {max(abs(d) for d in drift):.4f} s")
+    check("解算器报告了内容比值与目标",
+          "content_ratio" in info and "target_sec" in info, f"得到 {info}")
+
+    # ---- ② 天然就装得下 ⇒ 不变速（固定节奏 = TTS 自然语速） ----
+    items = mk(20, 1.0, 1.21)
+    ratio2, info2 = E._plan_global_tempo(items, target_len=80.0)
+    check("配音本来就装得下 ⇒ 不变速（比值 1.0）",
+          abs(ratio2 - 1.0) < 1e-9, f"得到 {ratio2:.4f}")
+
+    # ---- ③ 压不动 ⇒ 顶到上限，并如实留下「装不下」的证据 ----
+    items = mk(20, 0.0, 1.60)
+    ratio3, info3 = E._plan_global_tempo(items, target_len=60.0)
+    check("压不动 ⇒ 比值顶到上限 1.35",
+          abs(ratio3 - 1.35) < 1e-9, f"得到 {ratio3:.4f}")
+    check("顶到上限仍装不下 ⇒ 如实报告（planned > target）",
+          info3["planned_sec"] > info3["target_sec"],
+          f"得到 {info3}")
+
+    # ---- ④ 落位规则：不叠音 ----
+    items = [(0.0, 3.0, 10.0, None), (1.0, 4.0, 10.0, None)]
+    pos4, _t = E._layout([it[0] for it in items], [it[2] for it in items])
+    check("落位不叠音（后一句不早于前一句结束）",
+          pos4[1] >= pos4[0] + 10.0 - 1e-9,
+          f"得到 {pos4}")
 
 
 # --------------------------------------------------------------------------- #
-# C. 真机端到端
+# C. 源码级
+# --------------------------------------------------------------------------- #
+def part_c() -> None:
+    section("C. 源码级：实现必须是「全局统一」而不是「逐句」")
+    src = (REPO / "src" / "wdnapps_audio_chat" /
+           "cards" / "qwen3_asr" / "dub.py").read_text(encoding="utf-8")
+    tempo_src = (REPO / "src" / "wdnapps_audio_chat" /
+                 "cards" / "qwen3_asr" / "tempo.py").read_text(encoding="utf-8")
+
+    check("dub.py 不再引用逐句拟合器",
+          "TempoFitter" not in src, "")
+    check("dub.py 不再有逐句专用的字段（tempo_needed / tempo_clamped）",
+          "tempo_needed" not in src and "tempo_clamped" not in src, "")
+    check("用了全局变速器（GlobalTempo）", "GlobalTempo" in src, "")
+    check("有全局比值解算器（_plan_global_tempo）",
+          "_plan_global_tempo" in src, "")
+    check("落位仍是「不早于上一句的结束」（不叠音）",
+          "max(float(o), cursor)" in src, "")
+    check("音轨按源长补齐（音轨 == 视频轨 == 源长）",
+          "want > arr.size" in src, "")
+    check("句子带 tempo 字段（固定节奏的证据）",
+          "tempo: float = 1.0" in src, "")
+    check("句子带 drift_sec（落位漂移的证据）",
+          "drift_sec: float = 0.0" in src, "")
+    check("变速模块不再提供逐句 fit 接口",
+          "def fit(" not in tempo_src, "")
+
+
+# --------------------------------------------------------------------------- #
+# D. 真机端到端
 # --------------------------------------------------------------------------- #
 BASE = "https://127.0.0.1:8000"
 _CTX = ssl.create_default_context()
@@ -189,8 +257,8 @@ def _wait_job(job_id: str, limit: float = 2400.0) -> dict:
     return _api("GET", "/api/qwen3-asr/dub/status")
 
 
-def part_c() -> None:
-    section("C. 真机端到端：含音轨的视频 → **与原生等长**的配音视频")
+def part_d() -> None:
+    section("D. 真机端到端：含音轨的视频 → **固定节奏 + 与原生等长**")
     if not Path(VIDEO).is_file():
         check("源视频存在（%s）" % VIDEO, False, "找不到测试素材")
         return
@@ -210,75 +278,74 @@ def part_c() -> None:
     sents = st.get("sentences") or []
     check("拿到了逐句结果", len(sents) > 0, f"得到 {len(sents)}")
 
-    # ---- ① 每句：配音的结束 == 原声的结束 ----
-    #
-    # ⚠️⚠️ **分两类断言**（2026-11-30 改）——
-    #
-    # * **压得进去的**（``tempo_needed == tempo``）⇒ **必须**在「原声说完
-    #   这句的那一刻」说完（误差 ≤ 50 ms）；
-    # * **压不进去的**（``tempo_needed > tempo``，被限幅了）⇒ 它**必然**
-    #   轻微超时 ⇒ **不能**拿它断言严格对齐 ⇒ 但**必须被报告出来**
-    #   （作业的 warnings 里要有）。
-    aligned = []
-    off = []
-    clamped = []
-    for s in sents:
-        if not (s.get("trans") or "").strip():
-            continue
-        d_end = float(s.get("dub_end_sec") or 0.0)
-        e_end = float(s.get("end_sec") or 0.0)
-        if d_end <= 0:
-            continue
-        tempo = float(s.get("tempo") or 1.0)
-        needed = float(s.get("tempo_needed") or tempo)
-        delta = abs(d_end - e_end)
-        # ⚠️⚠️ **用服务端给的布尔标志**，不要自己比两个浮点数 ——
-        # ``as_dict()`` 把比值舍入到 3 位小数 ⇒ 「需要的 1.0004」与
-        # 「实际的 1.0004」会舍成 1.000 / 1.001 ⇒ 自己比就会**误判**
-        # 成「被限幅」（实测：句 2 被错标，实际它对齐得分毫不差）。
-        if bool(s.get("tempo_clamped")):
-            clamped.append((s.get("orig", "")[:16], round(e_end, 2),
-                            round(d_end, 2), round(delta, 3), tempo, needed))
-            continue
-        aligned.append(delta)
-        if delta > 0.05:
-            off.append((s.get("orig", "")[:16], round(e_end, 2),
-                        round(d_end, 2), round(delta, 3)))
-    check("每句都记了配音的结束时间", len(aligned) > 0,
-          f"得到 {len(aligned)} 句")
-    if aligned:
-        worst = max(aligned)
-        check("**压得进去的每一句，配音都在「原声说完这句」的那一刻说完**"
-              "（误差 ≤ 50 ms）",
-              worst <= 0.05,
-              "最差 %.3f s；超差的句: %s" % (worst, off[:5]))
-        print("  逐句对齐误差（%d 句压得进去的）: 最大 %.4f s / 平均 %.4f s"
-              % (len(aligned), worst, sum(aligned) / len(aligned)))
-    check("压不进去的句子**都被报告了**（作业 warnings 里说清楚）",
-          len(clamped) == 0 or any(
-              "译文太长" in (w or "") for w in (st.get("warnings") or [])),
-          "得到 %d 句被限幅" % len(clamped))
-    if clamped:
-        print("  ⚠️ 压不进去的句（已如实报告，允许轻微超时）:")
-        for c in clamped:
-            print("     %s | 原声止 %.2f / 配音止 %.2f（差 %.3f s）"
-                  " | 变速 %.2f→需要 %.2f" % c)
-
-    # ---- ② 变速比：确实变速了，且都在可听范围 ----
+    # ---- ① **固定节奏**：所有句子的变速比必须完全相同 ----
     tempos = [float(s.get("tempo") or 1.0) for s in sents
               if (s.get("trans") or "").strip()]
     if tempos:
         tmin, tmax = min(tempos), max(tempos)
-        check("每句都记了变速比", all(t > 0 for t in tempos),
-              f"得到 {len(tempos)} 个")
-        check("变速比都在可听范围（0.4~3.5）", 0.4 - 1e-6 <= tmin
-              and tmax <= 3.5 + 1e-6, f"得到 {tmin:.3f}~{tmax:.3f}")
-        print("  变速比: %.3f ~ %.3f（中位 %.3f）"
-              % (tmin, tmax, sorted(tempos)[len(tempos) // 2]))
+        check("**所有句子的变速比完全相同**（固定节奏，不再忽快忽慢）",
+              (tmax - tmin) <= 1e-6,
+              f"得到 {tmin:.4f}~{tmax:.4f}（跨度 {tmax - tmin:.4f}）")
+        check("变速比在可听范围（0.85~1.35）",
+              0.85 - 1e-6 <= tmin and tmax <= 1.35 + 1e-6,
+              f"得到 {tmin:.3f}~{tmax:.3f}")
+        print("  全局变速比: %.4f（%d 句全部一致）" % (tmin, len(tempos)))
+    else:
+        check("每句都记了变速比", False, "一句译文都没拿到")
+
+    # ---- ② 落位：钉在原句起点；被挤后的句子如实报告 ----
+    #
+    # ⚠️⚠️ **为什么不能断言「零漂移」**（2026-11-30 用户实测后改）——
+    #
+    # 「固定节奏」与「每句都精确对齐」**不可兼得**：碎片句（原声只说一个
+    # 字、窗口 0.5~0.6 s，配 7 个词的英文译文）需要 **2~4×** 才塞得进自己的
+    # 窗口 ⇒ 在**可听的统一比值**（≤ 1.35×）下它**必然**冲出自己的窗口
+    # ⇒ 把后面几句往后挤。
+    #
+    # 实测（31 句）：每句「需要的比值」中位 1.03、**最大 4.08** ⇒ 统一比值
+    # 只能取 **1.118** ⇒ 漂移最大 **2.914 s**。
+    #
+    # ⇒ 判据改成：**漂移有界**（不是零）+ **如实被报告**。
+    drifts = []
+    for s in sents:
+        if not (s.get("trans") or "").strip():
+            continue
+        ds = float(s.get("dub_start_sec") or 0.0)
+        ss = float(s.get("start_sec") or 0.0)
+        if ds <= 0:
+            continue
+        drifts.append((s.get("orig", "")[:14], round(ss, 2), round(ds, 2),
+                       round(float(s.get("drift_sec") or 0.0), 3)))
+    check("每句都记了配音的起点", len(drifts) > 0, f"得到 {len(drifts)} 句")
+    if drifts:
+        worst = max(abs(d[3]) for d in drifts)
+        check("落位漂移**有界**（≤ 4 s：碎片句在统一比值下必然超时）",
+              worst <= 4.0,
+              f"最大 {worst:.3f} s")
+        check("漂移**如实报告**（作业 warnings 里说清楚被挤的句数）",
+              any("被前面的句子往后挤" in (w or "")
+                  for w in (st.get("warnings") or [])),
+              f"得到 {st.get('warnings')}")
+        print("  落位漂移: 最大 %.3f s（%d 句 > 0.5 s）"
+              % (worst, sum(1 for d in drifts if abs(d[3]) > 0.5)))
+        if worst > 0.5:
+            print("  ⚠️ 被挤后的句（已如实报告）:")
+            for x in drifts:
+                if abs(x[3]) > 0.5:
+                    print("     %s | 原句 %.2f / 配音 %.2f（迟 %.3f s）" % x)
+
+        # 配音的时间轴必须**单调且不重叠**（字幕就烧在这条时间轴上）
+        bad = [(a, b) for a, b in zip(
+            [float(s.get("dub_start_sec") or 0) for s in sents],
+            [float(s.get("dub_end_sec") or 0) for s in sents])
+            if b > 0 and a > b]
+        check("配音时间轴单调不重叠（字幕时间轴就靠它）",
+              not bad, f"得到 {bad[:3]}")
 
     # ---- ③ 视频轨 / 音轨 == 源长 ----
     video = st.get("video_path") or ""
     audio = st.get("audio_path") or ""
+    sdur = 0.0
     if video and Path(video).is_file():
         import av
         c = av.open(video)
@@ -305,10 +372,16 @@ def part_c() -> None:
     if audio and Path(audio).is_file():
         with wave.open(audio, "rb") as wf:
             adur = wf.getnframes() / float(wf.getframerate())
-        check("WAV 音轨长度 == 源长", abs(adur - sdur) <= 0.5,
+        check("WAV 音轨长度 == 源长", sdur > 0 and abs(adur - sdur) <= 0.5,
               f"得到 {adur:.3f} s / 源 {sdur:.3f} s")
 
-    for w in st.get("warnings") or []:
+    # ---- ④ 作业报告里说了全局变速 ----
+    warns = st.get("warnings") or []
+    check("作业报告了全局统一变速",
+          any("全局统一变速" in (w or "") for w in warns),
+          f"得到 {warns}")
+
+    for w in warns:
         print("  ⚠️", w)
 
 
@@ -319,11 +392,12 @@ def main() -> int:
     ap.add_argument("--http", action="store_true", help="跑真机端到端")
     args = ap.parse_args()
 
-    print("\033[1m逐句变速 / 与原生等长 回归\033[0m")
+    print("\033[1m全局统一变速 / 固定节奏 / 与原生等长 回归\033[0m")
     part_a()
     part_b()
+    part_c()
     if args.http:
-        part_c()
+        part_d()
     else:
         print("\n（真机端到端没跑：加 --http）")
 
