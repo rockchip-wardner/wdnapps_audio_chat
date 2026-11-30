@@ -10,6 +10,23 @@
 1. 导出里「未翻译」的句子有好几条；
 2. **导出里的分行和画面字幕对不上** —— 画面是 3 行，导出合成成 1 句。
 
+口径（2026-11-30 改）
+====================
+
+字幕的**显示单位是行**（42 列 / 7 秒 ⇒ 行**可以**是句子的一部分），
+而**翻译 / 配音的单位必须是完整的句** ⇒ 三种身份、三个单元：
+
+=========  ==============  ==========================
+身份        单元             谁用
+=========  ==============  ==========================
+显示        **行**（句内折行）  画面字幕 / 烧字幕的排版
+翻译        **句**            MT 模型
+配音        **句**            TTS
+=========  ==============  ==========================
+
+⇒ 导出烧的字幕**一条 = 一句**（中英一一对应）⇒ 与画面对比的是**句**，
+不是行 ⇒ 画面上的行要**按句合并**之后再比。
+
 根因（见 ``docs/DUB_EXPORT_LINE_ALIGNMENT_REPORT.md``）：导出走的是
 **句级**翻译（``tr_mode="sentence"``），而画面字幕是**行级**（前端
 ``_epochLines``）⇒ 两套切分口径 ⇒ 行数对不上（170 句 vs 296 行）。
@@ -134,9 +151,31 @@ PROBE = """
 """
 
 
+#: 句末标点（与后端 ``_SUB_HARD_END_RE`` 同口径）。
+_TERM_END = ("。", "！", "？", "!", "?", "…", ".")
+
+
 def _norm(text: str) -> str:
     """比的时候把空白**压掉**（行尾的空格不算内容）。"""
     return re.sub(r"\s+", "", text or "")
+
+
+def _merge_to_sentences(lines: list) -> list:
+    """把画面的**行**按句合并（句末标点收尾）。
+
+    ⚠️ 画面的行是**句内折行** ⇒ 一句占 1~N 行 ⇒ 合并回去就是句 ⇒ 才能
+    和导出的**句**逐句比对。
+    """
+    out = []
+    cur = []
+    for t in lines:
+        cur.append(t)
+        if str(t or "").rstrip().endswith(_TERM_END):
+            out.append("".join(cur))
+            cur = []
+    if cur:
+        out.append("".join(cur))
+    return out
 
 
 def _ensure_models() -> bool:
@@ -258,40 +297,41 @@ def main() -> int:
         page.wait_for_timeout(3000)
         card = page.evaluate(PROBE)
 
-        section("C. 逐行比对：卡片画面字幕 vs 导出烧的字幕")
+        section("C. 逐句比对：卡片画面字幕 vs 导出烧的字幕")
         card_lines = [t for t in (card.get("lines") or [])]
+        card_sents = _merge_to_sentences(card_lines)
         sent = st.get("sentences") or []
-        dub_lines = [str(s.get("orig") or "") for s in sent]
-        print("  画面字幕 {} 行 / 导出 {} 行（页面收到 {} 轮）".format(
-            len(card_lines), len(dub_lines), card.get("rounds")))
+        dub_sents = [str(s.get("orig") or "") for s in sent]
+        print("  画面字幕 {} 行 → {} 句 / 导出 {} 句（页面收到 {} 轮）".format(
+            len(card_lines), len(card_sents), len(dub_sents), card.get("rounds")))
 
         check("卡片画面字幕有行", len(card_lines) > 0,
               "得到 {} 行".format(len(card_lines)))
-        check("导出有行", len(dub_lines) > 0,
-              "得到 {} 行".format(len(dub_lines)))
+        check("导出有句", len(dub_sents) > 0,
+              "得到 {} 句".format(len(dub_sents)))
 
-        same_n = len(card_lines) == len(dub_lines)
-        check("行数一致", same_n,
-              "画面 {} 行 / 导出 {} 行".format(len(card_lines), len(dub_lines)))
+        same_n = len(card_sents) == len(dub_sents)
+        check("句数一致", same_n,
+              "画面 {} 句 / 导出 {} 句".format(len(card_sents), len(dub_sents)))
 
-        if card_lines and dub_lines:
-            n = min(len(card_lines), len(dub_lines))
+        if card_sents and dub_sents:
+            n = min(len(card_sents), len(dub_sents))
             first_bad = -1
             for i in range(n):
-                if _norm(card_lines[i]) != _norm(dub_lines[i]):
+                if _norm(card_sents[i]) != _norm(dub_sents[i]):
                     first_bad = i
                     break
-            check("逐行文本一致", first_bad < 0,
-                  "第 {} 行开始不一样".format(first_bad + 1))
+            check("逐句文本一致", first_bad < 0,
+                  "第 {} 句开始不一样".format(first_bad + 1))
             if first_bad >= 0:
                 lo = max(0, first_bad - 2)
                 for i in range(lo, min(n, first_bad + 3)):
                     mark = "  <<<" if i == first_bad else ""
-                    print("    [{}] 画面: {!r}".format(i, card_lines[i]))
-                    print("    [{}] 导出: {!r}{}".format(i, dub_lines[i], mark))
+                    print("    [{}] 画面: {!r}".format(i, card_sents[i]))
+                    print("    [{}] 导出: {!r}{}".format(i, dub_sents[i], mark))
             else:
                 for i in range(min(n, 3)):
-                    print("    [{}] {!r}".format(i, card_lines[i]))
+                    print("    [{}] {!r}".format(i, card_sents[i]))
 
         section("D. 导出质量：没有「未翻译」的行")
         empty = [i for i, s in enumerate(sent) if not str(s.get("trans") or "").strip()]
@@ -301,12 +341,16 @@ def main() -> int:
         check("作业没有「没翻出来」的告警", "没翻出来" not in warns,
               "得到 {}".format(warns[:200]))
 
-        # ⚠️ **老口径（句级）会把多行合成一句** ⇒ 行数会明显变少。
-        #    ⇒ 这里钉住「导出的行数 ≈ 画面的行数」而不是「句数」。
-        lens = [len(_norm(t)) for t in dub_lines]
-        check("导出的行都**不长**（不是合成出来的大句子）",
+        # ⚠️⚠️ **导出的每一句都必须是完整的句子** —— 这是「翻译 / 配音的
+        #    单位 = 句」的核心断言：模型看到的是完整的话 ⇒ 不会猜。
+        #    （用户报过「么新的见地？OK。」被猜成 "No new ideas?"。）
+        frag = [t for t in dub_sents if not t.rstrip().endswith(_TERM_END)]
+        check("导出的每一句都是**完整的句子**（没有半句）", not frag,
+              "{} 句是半句：{}".format(len(frag), [t[:30] for t in frag[:5]]))
+        lens = [len(_norm(t)) for t in dub_sents]
+        check("导出的句都**不长**（不是三行合并出来的大句子）",
               bool(lens) and max(lens) <= 90,
-              "最长 {} 字（共 {} 行）".format(max(lens) if lens else 0, len(lens)))
+              "最长 {} 字（共 {} 句）".format(max(lens) if lens else 0, len(lens)))
 
         check("页面没有 JS 报错", not errors, "; ".join(errors[:3]))
         browser.close()
