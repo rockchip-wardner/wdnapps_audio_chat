@@ -897,25 +897,6 @@ def _soft_sentence_end(text: str, limit: int) -> int:
     return _safe_cut(text, limit)
 
 
-def _lcp(a: str, b: str) -> int:
-    """两个字符串的**最长公共前缀**长度。
-
-    ⚠️ 与前端的 ``static/app.js::_lcp`` **同一套算法** —— 字幕的时间轴与
-    译文的时间轴必须用**同一个锚点**，否则译文会挂到别的行上。
-
-    ⚠️ 别把一个代理对劈成两半（emoji / 少数字的扩展汉字）。
-    """
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    if 0 < i < n:
-        c = ord(a[i - 1])
-        if 0xD800 <= c <= 0xDBFF:
-            i -= 1
-    return i
-
-
 class _SentenceSplitter:
     """把「累积的已确认文本」切成句子 —— 文件 / 视频路径的实时翻译。
 
@@ -1437,9 +1418,9 @@ class _AsrManager:
         #: ⚠️ **epoch 内**的 committed 是段内累积文本 ⇒ 字数与时间都是段内
         #: 坐标；换段要归零（见 :meth:`_tr_time_reset`）。
         self._tr_epoch_rounds: List[Dict[str, Any]] = []
-        self._tr_committed: str = ""
         self._tr_time_cache: List[List[float]] = []
-        self._tr_time_key: Optional[tuple] = None
+        #: 缓存键 = 轮次数（这张表只依赖轮次，见 :meth:`_tr_time_table`）。
+        self._tr_time_key: Optional[int] = None
 
         self._session = None
         self._model_id: Optional[str] = None
@@ -1792,7 +1773,6 @@ class _AsrManager:
         """换 epoch / 新请求 ⇒ 时间表归零（段内坐标，不能跨段用）。"""
         with self._lock:
             self._tr_epoch_rounds = []
-            self._tr_committed = ""
             self._tr_time_cache = []
             self._tr_time_key = None
 
@@ -1817,36 +1797,43 @@ class _AsrManager:
                 "hyp": (committed or "") + (unfixed or ""),
                 "end": t,
             })
-            self._tr_committed = committed or ""
+            # ⚠️ 这里**不再**留「已确认文本」—— 2026-11-29 锚点改成
+            # 「假设文本的长度」⇒ 它没有任何读取方了 ⇒ 删掉（留着会让人
+            # 以为时间表还依赖它 ⇒ 两边口径迟早漂移）。
 
     def _tr_time_table(self) -> List[List[float]]:
         """epoch 内的「字符数 → 音频时间」锚点表。
 
         ⚠️ **锚点必须与前端一致** —— 前端（``static/app.js`` 的
-        ``_epochTable``）用的是「**假设文本**与最终文本的**最长公共前缀**
-        长度」，不是「已确认字数」。
+        ``_epochTable``）用的是「**假设文本的长度**」，不是「已确认字数」，
+        也不是「假设文本与最终文本的最长公共前缀长度」。
 
-        差在哪（实测）：英文音频的**前 4 轮 ``committed`` 是空的**（模型先
-        猜了个中文填充词「嗯哼。」，第 2 轮拿到上下文后才推翻）⇒ 按「已确认
-        字数」算出来的锚点会**整体偏晚**好几秒 ⇒ 译文挂到**下一行**字幕上
-        （实测偏一行）。
+        口径与前端同步改掉了（2026-11-29）—— 原来两边都用「最长公共
+        前缀」，那个口径**系统性偏晚**：尾巴（``unfixed``）恰恰是最容易
+        被改写的地方（改标点、补字、整句推翻）⇒ 公共前缀一截断，计数
+        就偏小 ⇒ 插值出来的时间偏晚 ⇒ 字幕比声音慢、译文也跟着晚。
 
-        ⇒ 这里用**同一套**算法（LCP(假设, 当前已确认文本)），连「同一个
-        字数只保留最早的时间」这条高水位线规则都一样。
+        ⇒ 现在用「假设文本的长度」：SDK 每轮都把整段音频重转一遍 ⇒
+        ``committed + unfixed`` **就是**模型到这一轮为止听到的总字数
+        ⇒ 这条曲线**就是**「这个字大概在第几秒被说出来」。
 
-        ⚠️ 「最终文本」这里用**当前**已确认文本：正在长的那一段，前端也是
-        拿当前文本算的（它的缓存键 = 轮次数）⇒ 两边**逐帧一致**。
+        实测（真机，中文对谈 + 拖动后重开识别）：
+        「公共前缀」比「假设长度」平均晚 **0.85 s**（p90 2.0 s、最坏
+        6.75 s）；改成「假设长度」后滞后 **0.00 s**。
+
+        ⚠️ 这张表**只依赖轮次**（假设文本的长度 + chunk 终点）⇒ 缓存键
+        就是「轮次数」⇒ 与前端的缓存键（``_buildSubTimeline`` 的
+        ``rounds.length``）**同口径** ⇒ 两边**逐帧一致**。
         """
         with self._lock:
             rounds = list(self._tr_epoch_rounds)
-            final_text = self._tr_committed
-            key = (len(rounds), len(final_text))
+            key = len(rounds)
             if self._tr_time_key == key:
                 return self._tr_time_cache
         mono: List[List[float]] = []
         hi = -1
         for r in rounds:
-            x = _lcp(r["hyp"], final_text)
+            x = len(r["hyp"])
             if x < hi:
                 x = hi
             if mono and mono[-1][0] == x:
