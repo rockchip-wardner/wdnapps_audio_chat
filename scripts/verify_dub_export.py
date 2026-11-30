@@ -337,6 +337,66 @@ def part_f() -> None:
           "pts90 <= result.last_pts90" in src)
     check("mux：送 EOS 冲尾帧（否则片尾丢帧）", "eos=True" in src)
 
+    # ⚠️⚠️⚠️ **片尾冻结的 PTS 基准必须固定在循环外**（2026-11-30 修）——
+    #
+    # 原来的写法 ``pts90 = result.last_pts90 + (k + 1) * frame_dur`` 里，
+    # ``result.last_pts90`` 在循环**里**每轮都被覆盖 ⇒ 基准自己往上爬
+    # ⇒ 冻结帧的时间戳变成**三角数** ⇒ 10 分钟的片子被撑成 1:06:22
+    # （实测 450 帧：末帧 615 s → 3982 s，与实测误差 0.000 s）。
+    check("片尾冻结：PTS 基准在循环外固定（base_pts90）",
+          "base_pts90 = result.last_pts90" in src)
+    check("片尾冻结：没有用会变的 last_pts90 当基准",
+          "pts90 = result.last_pts90 + (k + 1) * frame_dur" not in src)
+    check("片尾冻结：帧数上限够补满音轨（不再是拍脑袋的 15 秒）",
+          "15 * float(max(1, fps))" not in src)
+
+    # ⚠️ **纯逻辑复算**（不占 NPU、不需要素材）——
+    # 把「冻结帧的 PTS 怎么爬」这件事算两遍：旧的（基准在循环里爬）
+    # 与新的（基准固定）⇒ 断言新的是**线性**的。
+    #
+    # 真实素材的量级：源 600 s、音轨 718.5 s ⇒ need=118.5 s、fps=30
+    # ⇒ pad=3555 帧（补满音轨）。
+    fps, frame_dur, last_sec, audio_sec = 30, 3000, 599.97, 718.49
+    need = audio_sec - (last_sec + 1.0 / fps)
+    pad = int(-(-need * fps // 1))          # ceil
+    base = int(last_sec * 90000)
+
+    def _final_pts(buggy: bool) -> int:
+        """返回冻结完之后最后一帧的 pts（90 kHz）。
+
+        旧写法：``result.last_pts90`` 每轮被覆盖 ⇒ 基准在爬 ⇒
+        偏移是**三角数**；新写法：基准固定 ⇒ 偏移是线性的。
+        """
+        p = base
+        for k in range(pad):
+            if buggy:
+                p = p + (k + 1) * frame_dur      # ← 基准在爬
+            else:
+                p = base + (k + 1) * frame_dur   # ← 基准固定
+        return p
+
+    buggy_sec = _final_pts(True) / 90000.0
+    fixed_sec = _final_pts(False) / 90000.0
+    check("片尾冻结（复算）：旧写法会把 10 分钟撑成 1 小时以上",
+          buggy_sec > 3000.0, f"得到 {buggy_sec:.1f}s")
+    check("片尾冻结（复算）：新写法补满 need（视频 ≈ 音轨长度）",
+          abs(fixed_sec - audio_sec) <= 0.5,
+          f"得到 {fixed_sec:.1f}s（音轨 {audio_sec:.1f}s）")
+
+    # ⚠️⚠️ **变量遮蔽**：`_reuse_page_result` 的入参 ``src`` 是**源文件的
+    # Path** ⇒ 一旦被 ``src, tgt = _lang_pair(job)`` 覆盖成语言代码，
+    # 后面那句 ``src.name`` 就炸 ⇒ ``AttributeError: 'str' object has no
+    # attribute 'name'`` ⇒ **整个导出作业当场崩**（2026-11-30 实测：
+    # 走「复用页面识别结果」这条路时必崩）。
+    _dub_src = (REPO / "src" / "wdnapps_audio_chat" / "cards" / "qwen3_asr"
+                / "dub.py").read_text(encoding="utf-8")
+    _body = _dub_src.split("def _reuse_page_result", 1)[-1].split("\n    def ", 1)[0]
+    check("复用路径：语言代码不叫 src（别覆盖源路径参数）",
+          "src, tgt = _lang_pair(job)" not in _body,
+          "src/tgt 仍然覆盖了入参 src")
+    check("复用路径：取源文件名用的是 Path(src).name",
+          "Path(src).name" in _body)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -646,6 +706,40 @@ def part_d(base: str) -> None:
         check("视频导出：视频能解出画面", nv > 0, f"得到 {nv} 帧")
         check("视频导出：音频能解出声音", na > 0, f"得到 {na} 帧")
         print(f"  产物: {video}（{nv} 帧视频 / {na} 帧音频）")
+
+        # ⚠️⚠️⚠️ **时长必须对得上**（2026-11-30 修）——
+        #
+        # 背景：片尾「冻结最后一帧」那段（``video_burn.py``）把 **PTS 基准**
+        # 算错了 —— 基准在循环里被自己改掉 ⇒ 冻结帧的时间戳变成**三角数**
+        # ⇒ **10 分钟的片子能撑成 1:06:22**（实测：450 帧的冻结把末帧从
+        # 615 s 推到 3982 s，与实测误差 0.000 s）。
+        #
+        # ⇒ 这条断言就是当初**漏掉**那个 BUG 的那条：以前只验「有视频轨 /
+        #   有音频轨 / 能解出帧」，**从不断言时长**。
+        #
+        # ⇒ 语义：视频轨要盖住**源**与**音轨**里更长的那个
+        #   （译文比原声长 ⇒ 片尾冻结补到音轨末尾；译文更短 ⇒ 保持原长）。
+        import av as _av
+        c = _av.open(str(video))
+        vs = next((s for s in c.streams if s.type == "video"), None)
+        aus = next((s for s in c.streams if s.type == "audio"), None)
+        vdur = (float(vs.duration or 0) * float(vs.time_base or 1)) if vs else 0.0
+        adur = (float(aus.duration or 0) * float(aus.time_base or 1)) if aus else 0.0
+        c.close()
+        c = _av.open(str(src))
+        svs = next((s for s in c.streams if s.type == "video"), None)
+        sdur = (float(svs.duration or 0) * float(svs.time_base or 1)) if svs else 0.0
+        c.close()
+        want = max(sdur, adur)
+        check("视频导出：视频轨时长 ≈ 音轨时长（片尾冻结没把时间轴撑开）",
+              adur > 0 and abs(vdur - adur) <= 2.0,
+              f"视频 {vdur:.1f}s / 音频 {adur:.1f}s")
+        check("视频导出：视频轨时长 ≈ max(源长, 音轨长)",
+              want > 0 and abs(vdur - want) <= 2.0,
+              f"视频 {vdur:.1f}s / 源 {sdur:.1f}s / 音频 {adur:.1f}s")
+        check("视频导出：视频没有比源长出一大截（旧的三角数 BUG 的症状）",
+              vdur <= max(sdur, adur) + 2.0,
+              f"视频 {vdur:.1f}s / 源 {sdur:.1f}s / 音频 {adur:.1f}s")
     else:
         check("视频导出：视频产物存在", False, f"得到 {video}")
 
