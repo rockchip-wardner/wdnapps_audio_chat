@@ -383,10 +383,11 @@ real    0m1.059s                      # ← 12 分钟的音轨，CPU 只要 1.06
 
 ---
 
-## 5. 验证过程中撞到的另外三次导出失败（都不是时长问题）
+## 5. 验证过程中撞到的另外三次导出失败（都不是时长问题）+ 一次环境故障
 
-为了让「修完之后有多长」有实测数据，这轮连着跑了**四次**导出，**前三次都失败**。
-三次的原因**各不相同**，但暴露了同一个产品级脆弱点：**配音导出没有单句容错
+为了让「修完之后有多长」有实测数据，这轮连着跑了**五次**导出：
+**前三次失败、第四次跑通、第五次被环境故障打断**。
+失败的原因**各不相同**，但暴露了同一个产品级脆弱点：**配音导出没有单句容错
 ——任何一次 TTS 抖动 ⇒ 整个作业作废**（前面 5 分钟的识别 + 翻译 + 一半的合成全白跑）。
 
 ### 5.1 第一次（08:45）：TTS 推理烧穿了 worker 的 60 秒预算
@@ -446,6 +447,29 @@ RuntimeError: 合成失败: RuntimeError: TTS 推理失败: LLMRPCSession[…]
   ⇒ **不是**降级到对端（09:47 重启初期曾降级过一次：`REMOTE instance qwen3-tts adopted`）；
 * 识别+翻译 4 分钟 → 合成 11 分钟 → 烧字幕 2 分钟 ⇒ **共 17 分钟**；
 * 产物：**视频轨 725.633 s / 音轨 725.608 s**（§2.2）。
+
+### 5.5 第五次（12:05）：**RK182X PCIe 卡卡死 ⇒ 本板彻底失去 TTS**
+
+```
+12:05:25 RuntimeError: TTS 推理失败: … TimeoutError: inference exceeded 60.0s
+12:05:37 compute_registry: stop_instance_local exit model=qwen3-tts instances=1 elapsed=15.01s
+12:05:38 compute_worker for qwen3-tts @ npu=-1 exited rc=-9
+12:33:52 instance qwen3-tts @ npu=1 → error: AssertionError: init text_projection runtime failed
+```
+
+⇒ 这就是宿主 AGENTS 里记的那个「**RK182X NPU 卡 PCIe 端点卡死**」：
+
+* **服务重启救不回来** —— 恢复路径（`registry.recover_wedged_instance`）用
+  `eager_load=False` 重新 spawn ⇒ **命令行里没有 `--npu`** ⇒ worker 不会
+  自己加载模型 ⇒ PCIe 卡又卡着 ⇒ load 永远失败 ⇒
+  `session not loaded` / `功能未启用: swcap_text_to_speech`；
+* 注册表还会**再起一个** worker、有时误起在 **npu0**
+  （`AssertionError: init speech_decoder runtime failed`）⇒ 板上出现两个 TTS worker；
+* ⇒ **唯一有效的恢复 = 整机重启**（2026-11-30 12:37 用户执行 ⇒ 本机 TTS 恢复）。
+
+⇒ **代价**：这一轮有 **3 个回归脚本**（`dub_line_alignment` / `dub_ui` /
+`prefetch_cache`）**被它连累**（它们要 TTS）⇒ 但它们**在本机 TTS 健康时
+全是绿的** ⇒ 是**环境问题，不是产品缺陷**。
 
 ---
 
