@@ -1613,7 +1613,14 @@ class DubEngine:
 
         out: List[DubSentence] = []
         untranslated = 0
-        src, tgt = _lang_pair(job)
+        # ⚠️⚠️ **别叫 ``src``**（2026-11-30 修）——
+        #
+        # 这里的 ``src`` 是**入参**（源文件的 ``Path``）⇒ 一旦被语言代码
+        # 覆盖，后面 ``src.name`` 就变成「字符串没有 name」⇒
+        # ``AttributeError: 'str' object has no attribute 'name'``
+        # ⇒ **整个导出作业当场崩**（实测：走「复用页面识别结果」这条路时
+        # 必崩 —— 因为只有这条路才会走到下面那句 ``src.name``）。
+        src_lang, tgt_lang = _lang_pair(job)
         for r in rows:
             orig = str(r.get("orig") or "").strip()
             trans = str(r.get("trans") or "").strip()
@@ -1638,7 +1645,7 @@ class DubEngine:
             # ⇒ 但**「源语==目标语」的透传**（ASR 把中文判成 English 时）
             # 仍可能把中文塞进来 ⇒ 这里补一道**同样的判据**（口径一致）。
             status = str(r.get("status") or "done")
-            if not _is_real_translation(orig, trans, status, src, tgt):
+            if not _is_real_translation(orig, trans, status, src_lang, tgt_lang):
                 trans = ""
                 untranslated += 1
             out.append(DubSentence(orig=orig, trans=trans,
@@ -1670,7 +1677,7 @@ class DubEngine:
         out.sort(key=lambda s: s.start_sec)
         job.warnings.append(
             "复用了页面上那次识别的结果（{} 句，没有重新识别）".format(len(out)))
-        LOG.info("dub: 复用识别结果 %d 句（源 %s）", len(out), src.name)
+        LOG.info("dub: 复用识别结果 %d 句（源 %s）", len(out), Path(src).name)
         return out
 
     # ------------------------------------------------------------------ #
