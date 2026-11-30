@@ -341,10 +341,10 @@
                 <label class="asr-file-label" for="asr-interp-speaker">音色</label>
                 <select id="asr-interp-speaker" class="tts-select"></select>
                 <label class="asr-file-label" for="asr-interp-volume">音量</label>
-                <!-- ⚠️ **默认 5%**（2026-11-25 用户定案，同日第二次调整）——
-                     1% 太小声（底噪盖过语音）、0.5 太吵 ⇒ 5% 是折中；
-                     想听清楚自己往上拉。与 `app.js` 的 `volume: 0.05` 一致。 -->
-                <input type="range" id="asr-interp-volume" min="0" max="100" value="5" />
+                <!-- ⚠️ **默认 1%**（2026-11-30 用户定案）——
+                     **所有板载播放一律 1%**（产品默认与测试播放同一条纪律）；
+                     想听清楚自己往上拉。与 `app.js` 的 `volume: 0.01` 一致。 -->
+                <input type="range" id="asr-interp-volume" min="0" max="100" value="1" />
               </div>
               <!--
                 ⚠️ **紧贴「朗读语言」那一行**（2026-11-27 用户要求）——

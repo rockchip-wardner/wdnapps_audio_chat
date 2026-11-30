@@ -582,11 +582,10 @@ const Qwen3Asr = {
     speaker: "",         // 内置音色（SDK 的 SPK_ID）
     refSpeaker: "",      // 参考音色（voice-clone）—— 本板只有这类可用
     gateTouched: false,  // 用户**自己**选过播放时机吗（没选过才用默认）
-    // ⚠️ **默认 0.05（5%）**（2026-11-25 用户定案，同日第二次调整）——
-    // 同传的默认音量：1% 太小声（信号落到板载 codec 噪声底附近 ⇒ 听见的
-    // 「杂音」主要是底噪），0.5 太吵 ⇒ 5% 是折中。
+    // ⚠️ **默认 0.01（1%）**（2026-11-30 用户定案）——
+    // 同传的默认音量：**所有板载播放一律 1%**（产品默认与测试播放同一条）。
     // ⚠️ 想听清楚就**拉滑块**，别改默认值。
-    volume: 0.05,
+    volume: 0.01,
     source: "live",      // live | file —— 决定滞后口径
     tts: true,           // TTS 可用吗（不可用 ⇒ 降级为仅字幕）
     status: {},          // 最近一次后端状态
@@ -933,9 +932,9 @@ const Qwen3Asr = {
     });
     $("asr-interp-volume")?.addEventListener("change", (e) => {
       // ⚠️ **别用 `|| 10` 这种写法** —— 音量 0（静音）是合法值，
-      // 兜底值应该跟默认档一致（**0.01 = 1%**，2026-11-25 用户定案）。
+      // 兜底值应该跟默认档一致（**0.01 = 1%**，2026-11-30 用户定案）。
       const v = Number(e.target.value);
-      this._interp.volume = Number.isFinite(v) ? v / 100 : 0.05;
+      this._interp.volume = Number.isFinite(v) ? v / 100 : 0.01;
       this._interpSettings({ volume: this._interp.volume });
     });
     this._interpLoadOptions();
@@ -6239,12 +6238,24 @@ const Qwen3Asr = {
         //
         // ⚠️ **阈值用绝对电平**（0.02 ≈ -34 dBFS）—— 归一化之后输出峰值
         // ≈ 0.9 × 音量 ⇒ 5% ⇒ 0.045 ⇒ 用旧的 0.05 阈值会**永远报警**。
+        //
+        // ⚠️⚠️ **阈值必须跟着音量走**（2026-11-30 用户把默认音量定成
+        // **1%** ⇒ 归一化峰值 ≈ 0.9 × 0.01 = **0.009** ⇒ 死用 0.02 的
+        // 阈值 ⇒ **每次同传都报「太小听不见」** ⇒ 变成一句永远挂着的
+        // 噪音提示，用户还以为是故障）。
+        //
+        // ⇒ 阈值 = min(0.02, 0.45 × 当前音量)：
+        //   * 音量 ≥ 2.3% ⇒ 仍是原来的 0.02（**行为不变**）；
+        //   * 音量 = 1% ⇒ 0.0045 ⇒ 0.009 的正常峰值**不报警**；
+        //     而真出故障（峰值 0 ⇒ 死管道）**照样报**。
+        const curVol = Number(st.volume || this._interp.volume || 0.01);
+        const lowThr = Math.min(0.02, 0.45 * curVol);
         const outPeak = Number(ts.last_out_peak || 0);
         const rawPeak = Number(ts.last_raw_peak || 0);
         let level = "";
         if (outPeak <= 0) {
           level = "（没出声：PCM 写进了死管道）";
-        } else if (outPeak < 0.02) {
+        } else if (outPeak < lowThr) {
           const db = (20 * Math.log10(Math.max(outPeak, 1e-6))).toFixed(0);
           level = `（太小听不见：出声峰值 ${outPeak.toFixed(3)} ≈ ${db}dB）`
             + "· 把音量调大";
