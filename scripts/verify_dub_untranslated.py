@@ -158,9 +158,17 @@ def part_c() -> None:
     spoken: list = []
 
     def _fake_synth(text="", language="auto", speaker="", ref_speaker="",
-                    volume=0.5, first_window_frames=0, busy_wait_sec=90.0):
+                    volume=0.5, first_window_frames=0, busy_wait_sec=90.0,
+                    stats=None):
         spoken.append(text)
         # 0.4 s 的静音当"音频"
+        if stats is not None:
+            # ⚠️ **要跟宿主 ``synthesize_pcm`` 的 ``stats`` 口径一致**
+            # （2026-12-01 加的逐句计时）：``retries`` / ``waited_sec`` /
+            # ``infer_sec`` ⇒ 假实现也得填，否则调用方的汇总会拿到 0。
+            stats["retries"] = 0
+            stats["waited_sec"] = 0.0
+            stats["infer_sec"] = 0.4
         return (np.zeros(int(24000 * 0.4), dtype="<f4").tobytes(), 24000)
 
     real = bridge.synthesize_pcm

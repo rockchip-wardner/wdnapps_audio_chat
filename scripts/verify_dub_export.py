@@ -758,15 +758,40 @@ def part_h() -> None:
     from wdnapps_audio_chat.cards.qwen3_asr.dub import DubEngine, DubJob
 
     # ① 源码级：合成**之前**必须等本机 TTS。
+    #
+    # ⚠️ **2026-12-01 改**（导出改成流水线）—— 合成不再是 ``_run`` 里
+    # 那个 ``self._synthesize(...)`` 调用 ⇒ **「合成」的起点**变成
+    # **TTS 段线程里的第一个合成请求** ⇒ 判据跟着改：
+    # **等本机 TTS 必须排在任何合成请求之前**。
+    #
+    # ⇒ **意图不变**：不许在本机 TTS 就绪之前就发出第一个合成请求
+    # （否则 ``get_session()`` 抢先拿到对端板子的 TTS ⇒
+    #  「session not loaded」⇒ 整个作业失败）。
     src = (REPO / "src" / "wdnapps_audio_chat" / "cards" / "qwen3_asr"
            / "dub.py").read_text(encoding="utf-8")
-    wait_at = src.find("self._wait_local_tts(job)")
-    synth_at = src.find("self._synthesize(")
+    # ⇒ **判据**：在 **TTS 段的消费线程**（``_DubTtsStage._worker``）里，
+    #    「等本机 TTS」必须排在第一个 ``synthesize_pcm(`` **之前**。
+    #    （2026-12-01：等 TTS 挪进消费线程 ⇒ 判据跟着挪。）
+    _w0 = src.index("    def _worker(self)")
+    _w1 = src.index("class DubEngine")
+    _worker = src[_w0:_w1]
+    wait_at = _worker.find("_wait_local_tts(")
+    synth_at = _worker.find("synthesize_pcm(")
     check("合成之前必须等本机 TTS 就绪",
           wait_at > 0 and synth_at > 0 and wait_at < synth_at,
-          f"wait@{wait_at} synth@{synth_at}")
+          f"消费线程内 wait@{wait_at} synth@{synth_at}")
     check("等本机 TTS 用的是**本机**实例（不拿对端）",
           "include_remote=False" in src)
+    # ⇒ 合成**只**发生在 TTS 段线程里（不会有人绕过「等本机 TTS」）。
+    check("合成只发生在 TTS 段线程里（绕不过「等本机 TTS」）",
+          "class _DubTtsStage" in src
+          and src.count("synthesize_pcm(") >= 1,
+          "synthesize_pcm 调用点 = %d" % src.count("synthesize_pcm("))
+    # ⇒ 「等 TTS」在**消费线程**里 ⇒ 等的时候生产者照跑（不浪费）。
+    # ⚠️ 2026-12-01：调用多了个 ``set_phase=False``（消费线程**不抢**阶段名
+    #    ⇒ 阶段名归生产者 ⇒ 页面上的字不闪烁）。
+    check("等 TTS 在消费线程里（等的时候生产者照跑）",
+          "self._engine._wait_local_tts(self._job, set_phase=False)" in src)
 
     # ② 行为级：**没有本机实例** ⇒ 必须**等**，等到了才返回。
     class _FakeReg:

@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import re
 import shutil
 import tempfile
@@ -282,6 +283,75 @@ def sanitize_name(part: str, fallback: str = "x") -> str:
     return s or fallback
 
 
+def _judge_sentence(src: str, tgt: str, *, orig: str, trans: str,
+                    status: str, start_sec: float, end_sec: float
+                    ) -> Tuple[Optional["DubSentence"], bool, bool]:
+    """判一句「翻译结果」**能不能进导出** ⇒ 返回 ``(句子, 要不要合成, 没翻出来?)``。
+
+    ⚠️⚠️ **为什么必须是**一个**函数**（2026-12-01 流水线的硬要求）——
+    导出改成「**边翻边合成**」之后，一句译文**一到达**就要决定
+    「要不要送去 TTS」⇒ 这时**还没跑完整段** ⇒ 不能等最后再统一筛。
+
+    ⇒ 若「早合成」用的判据和「最终列表」用的判据**不是同一份** ⇒
+    会出两类错：
+    ① **没翻出来的句子被念出来**（翻译失败时后端广播的 ``text`` 是
+       **原文** ⇒ 英文音色把中文念出来 —— 用户报「导出成英文却还有
+       中文」的**声音那一半**）；
+    ② 字幕里有的句子**没有配音**（或者反过来）⇒ 落位整体错位。
+
+    ⇒ 所以两条路（**早合成** / **最终列表**）**都调这一个函数**。
+
+    返回值：
+
+    * ``句子 is None`` ⇒ **整句丢掉**（不进字幕、不进配音）；
+    * ``要不要合成 = False`` 且句子不是 None ⇒ **留在字幕里、但没有配音**
+      （就是「没翻出来」那几句：只有原文那行）。
+    """
+    trans = (trans or "").strip()
+    if not trans:
+        return None, False, False
+    try:
+        start = float(start_sec)
+        end = float(end_sec)
+    except (TypeError, ValueError):
+        return None, False, False
+    if start < 0:
+        return None, False, False
+    if end <= start:
+        end = start + _MIN_CUE_SEC
+    # ⚠️ **只有标点的碎片不进导出**（同批次缓存的口径）⇒ TTS 不会去念「。」
+    if not _has_content(trans):
+        return None, False, False
+    s = DubSentence(orig=(orig or "").strip(), trans=trans,
+                    start_sec=start, end_sec=end, status=(status or "done"))
+    # ⚠️⚠️ **「没翻出来」不许冒充译文**（2026-11-30 修）
+    if not _is_real_translation(s.orig, trans, s.status, src, tgt):
+        s.trans = ""
+        return s, False, True
+    return s, True, False
+
+
+def _fmt_timings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把 ``job.timings`` 整成**能 JSON 化**的样子。
+
+    ⚠️ 里面既有**标量**（各阶段秒数）也有**列表**（``tts_per_sentence``
+    的逐句明细）⇒ 不能一律 ``round(float(v), 3)``（列表会炸）。
+    """
+    out: Dict[str, Any] = {}
+    for k, v in (raw or {}).items():
+        if isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, (int, float)):
+            out[k] = round(float(v), 3)
+        elif isinstance(v, list):
+            out[k] = v
+        elif isinstance(v, dict):
+            out[k] = _fmt_timings(v)
+        else:
+            out[k] = str(v)
+    return out
+
+
 class DubBusyError(Exception):
     """配音导出**起不来**：页面上**有识别在跑**（严格互斥）。
 
@@ -373,6 +443,15 @@ class DubJob:
     started_at: float = 0.0
     finished_at: float = 0.0
     warnings: List[str] = field(default_factory=list)
+    #: **各阶段耗时**（秒）—— 导出慢的时候**要看这个**才知道慢在哪。
+    #:
+    #: ⚠️ **为什么要有**（2026-12-01 用户报「3 分钟的含音轨视频配音导出
+    #:    耗时很久」）—— 原来这条链路上只有一句 ``phase``（「合成语音中」），
+    #:    用户只能看到「卡在合成」⇒ 到底是**合成慢**、**识别慢**、还是
+    #:    **封装慢**，**分不出来**。
+    #:
+    #: ⇒ 现在每个阶段都记一份**墙钟秒数**（含 TTS 的「每句固定开销」）。
+    timings: Dict[str, float] = field(default_factory=dict)
     #: **主事件循环**（API 层是 async ⇒ 起作业时就有）。
     #:
     #: ⚠️ 译文要广播给 WS 订阅者，而订阅队列属于主循环 ⇒ 识别线程必须
@@ -402,6 +481,7 @@ class DubJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "warnings": list(self.warnings),
+            "timings": _fmt_timings(self.timings),
         }
 
 
@@ -843,6 +923,311 @@ def _trim_silence(arr, rate: int, thresh_db: float = -45.0,
     return arr[start:end]
 
 
+class _DubTtsStage:
+    """「翻译 → 合成」的**流水线段**（2026-12-01）。
+
+    ⚠️ **为什么要有它**（真机实测：3 分钟含音轨视频 ⇒ 266 s）：
+    导出原来是**严格串行**的 —— ASR+翻译**全部跑完**（46.7 s）才开 TTS
+    （191.2 s）⇒ 46.7 s 那段**纯等待**。
+
+    ⇒ 而 **ASR+翻译在 npu0、TTS 在 npu1** ⇒ **两张不同的卡天然不争抢
+    算力** ⇒ 只要**边翻边合成**，那 46.7 s 就能被**完全藏进** TTS 里
+    ⇒ **零资源代价**（不用多起模型、不用卸载任何东西）。
+
+    ⇒ 用法：
+
+    1. ``start()`` —— 起后台线程；
+    2. ``submit(seq, text, orig_start, orig_end)`` —— 翻译回调里**逐句**提交；
+    3. ``close()`` + ``join()`` —— ASR 结束后等队列排空；
+    4. ``items`` —— 合成好的 PCM（按 seq 索引）。
+
+    ⚠️ **为什么合成在后台线程、而不是回调里直接做**：
+    翻译服务的回调跑在**它自己的线程**上 ⇒ 在回调里同步合成 ⇒
+    **翻译队列被堵住** ⇒ 后面的句子出不来 ⇒ 反而更慢。
+    ⇒ 所以是「回调只投递、后台线程消费」。
+
+    ⚠️ **一个 session 同时只能有一个推理在飞**（``LLMRPCSession`` 的
+    RPC 执行器是 ``ThreadPoolExecutor(max_workers=1)``）⇒ 这里**只有
+    一个**消费线程 ⇒ TTS 仍是**串行**的（与原来的行为一致）。
+    """
+
+    def __init__(self, engine: "DubEngine", job: "DubJob",
+                 tts_lang: str,
+                 progress_cb: Optional[Any] = None) -> None:
+        self._engine = engine
+        self._job = job
+        self._tts_lang = tts_lang or ""
+        self._q: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        #: seq → ``(原句起点, 原句终点, 自然时长, arr)``
+        self._items: Dict[int, Tuple[float, float, float, Any]] = {}
+        #: **合成过的句数**（进度用）。
+        self._done = 0
+        #: ⚠️ **投递过的句数**（进度用）—— 合成段要显示「已合成 N/M 句」⇒
+        #: 分母 = **投递总数**，不是识别出的总句数（有些句子没译文 ⇒
+        #: 根本不合成 ⇒ 不该算进分母）。
+        self._submitted = 0
+        #: ⚠️ **生产者**投递完了没 —— **进度回调只在它结束后才发**
+        #: （没结束时总数还在涨 ⇒ 分母不稳定 ⇒ 进度会来回跳）。
+        self._producer_done = False
+        #: ⚠️ **进度回调**（2026-12-01）—— ``cb(done, total)``。
+        #: ⇒ 排空阶段（~190 s）页面上的进度条**不再是死数字**。
+        self._progress_cb = progress_cb
+        #: **合成真正在跑的时间**（秒）—— 队列空等的时间不算。
+        self._busy_sec = 0.0
+        #: **队列空等的时间**（秒）—— 翻译还没产出下一句时的等待。
+        self._idle_sec = 0.0
+        #: **采样率**（TTS 给的）。
+        self._rate = 24000
+        #: 消费线程撞到的**异常**（要抛回主线程 ⇒ 作业失败）。
+        self._error: Optional[BaseException] = None
+        self._closed = False
+        self._thread: Optional[threading.Thread] = None
+        #: 时间戳（算重叠用）。
+        self._started_at = 0.0
+        self._first_task_at = 0.0
+        self._last_task_at = 0.0
+        self._finished_at = 0.0
+        #: **生产者**（ASR+翻译）投递完的那一刻。
+        self._producer_done_at = 0.0
+        #: **生产者**跑多久（秒）—— 用来算「比串行省了多少」。
+        self._producer_sec = 0.0
+        #: **本机 TTS 等过了没**（只等一次）。
+        self._tts_ready = False
+        #: **等本机 TTS 就绪**花了多久（秒）。
+        self._wait_sec = 0.0
+
+    # ------------------------------------------------------------------ #
+    # 对外
+    # ------------------------------------------------------------------ #
+    def start(self) -> None:
+        """起后台消费线程。"""
+        self._started_at = time.time()
+        self._thread = threading.Thread(
+            target=self._worker, name="dub-tts-stage", daemon=True)
+        self._thread.start()
+
+    def submit(self, seq: int, text: str,
+               orig_start: float, orig_end: float) -> None:
+        """投递一句要合成的译文（**不阻塞**）。"""
+        text = (text or "").strip()
+        if not text:
+            return
+        with self._lock:
+            self._submitted += 1
+        self._q.put((int(seq), text, float(orig_start), float(orig_end)))
+
+    def close(self) -> None:
+        """不再接新活（**哨兵排在队尾** ⇒ 已投递的都会做完）。"""
+        self._closed = True
+        self._q.put(None)
+
+    def mark_producer_done(self, producer_sec: float = 0.0) -> None:
+        """**生产者**（ASR+翻译）投递完了 ⇒ 记下这一刻 + 它跑了多久。
+
+        ⚠️ 有了这个才能算「两段**并行**了多久」和「比串行省了多少」。
+
+        ⚠️ **同时也是「进度分母定下来了」的信号**（2026-12-01）——
+        在这之前总数还在涨 ⇒ 进度百分比会来回跳 ⇒ 只在**这里之后**
+        才发进度回调。
+        """
+        self._producer_done_at = time.time()
+        self._producer_sec = float(producer_sec or 0.0)
+        with self._lock:
+            self._producer_done = True
+        self._notify_progress()
+
+    def _notify_progress(self) -> None:
+        """把「已合成 N/M 句」报给回调（**只报真实进度**）。
+
+        ⚠️ **只有生产者结束之后才报**（2026-12-01）—— 之前总数还在涨 ⇒
+        分母不稳定 ⇒ 进度条会**来回跳** ⇒ 比死数字更让人困惑。
+        """
+        cb = self._progress_cb
+        if cb is None:
+            return
+        with self._lock:
+            if not self._producer_done:
+                return
+            done = int(self._done)
+            total = int(self._submitted)
+        if total <= 0:
+            return
+        try:
+            cb(self._job, done, total)
+        except Exception as exc:  # noqa: BLE001 —— 进度回调不许影响作业
+            LOG.debug("dub: 进度回调失败: %s", exc)
+
+    def _publish_timings(self) -> None:
+        """把**流水线的耗时事实**写进 ``job.timings``。
+
+        ⚠️ **放在这一层**（而不是 ``_run``）⇒ **不管谁在用**这段流水线
+        （真机导出 / 回归脚本 / 将来别的调用方），耗时统计都**一定有**。
+        """
+        t = self._job.timings
+        _busy = self.busy_sec
+        _idle = self.idle_sec
+        _stage = (self._finished_at - self._started_at) if self._finished_at \
+            else 0.0
+        t["tts_busy_sec"] = round(_busy, 3)
+        t["tts_idle_sec"] = round(_idle, 3)
+        t["tts_stage_sec"] = round(_stage, 3)
+        t["wait_local_tts_sec"] = round(self._wait_sec, 3)
+        # ⚠️ **重叠** = 生产者还在跑的时候，消费侧也在干活的那段墙钟。
+        _overlap = 0.0
+        if self._producer_done_at and self._started_at:
+            _overlap = max(0.0, self._producer_done_at - self._started_at)
+        t["pipeline_overlap_sec"] = round(_overlap, 3)
+        # ⚠️ **比串行省了多少** —— 串行要「生产者的时间 + 等 TTS 就绪 + 合成的忙时间」，
+        #    流水线只要「两段并行后的墙钟」。
+        #
+        # ⚠️⚠️ **必须把「等 TTS 就绪」也算进串行口径**（2026-12-01 真机复核）——
+        #    串行版里那段等待是**实打实**发生的（在 ASR 之后）⇒ 它**不是**
+        #    流水线省下来的 ⇒ 不算进串行口径 ⇒ 会把「省了多少」**算小**。
+        #    （流水线里这段等待被**藏进**生产者的运行窗口 ⇒ 不占总时长。）
+        _serial = self._producer_sec + self._wait_sec + _busy
+        t["serial_equivalent_sec"] = round(_serial, 3)
+        t["saved_by_overlap_sec"] = round(max(0.0, _serial - _stage), 3)
+
+    def join(self, timeout: float = 3600.0) -> None:
+        """等消费线程结束；**异常在这里抛回主线程**。"""
+        th = self._thread
+        if th is not None:
+            th.join(timeout=timeout)
+            if th.is_alive():
+                raise RuntimeError("合成线程没有在 %.0f 秒内结束" % timeout)
+        self._finished_at = time.time()
+        with self._lock:
+            err = self._error
+        # ⚠️ **耗时事实在这里落盘**（哪怕后面抛异常 ⇒ 也有数据可查）。
+        self._publish_timings()
+        if err is not None:
+            raise err
+
+    @property
+    def items(self) -> Dict[int, Tuple[float, float, float, Any]]:
+        with self._lock:
+            return dict(self._items)
+
+    @property
+    def done(self) -> int:
+        with self._lock:
+            return int(self._done)
+
+    @property
+    def rate(self) -> int:
+        with self._lock:
+            return int(self._rate)
+
+    @property
+    def busy_sec(self) -> float:
+        with self._lock:
+            return float(self._busy_sec)
+
+    @property
+    def idle_sec(self) -> float:
+        with self._lock:
+            return float(self._idle_sec)
+
+    # ------------------------------------------------------------------ #
+    # 内部
+    # ------------------------------------------------------------------ #
+    def _worker(self) -> None:
+        """消费线程：取一句 → 合成 → 存结果。"""
+        import numpy as np
+
+        from app.core.audio.tts_bridge import synthesize_pcm
+
+        last_end = time.time()
+        while True:
+            try:
+                task = self._q.get(timeout=0.1)
+            except queue.Empty:
+                # ⚠️ **空等**（翻译还没产出下一句）—— 这段时间**不是**合成耗时。
+                now = time.time()
+                with self._lock:
+                    self._idle_sec += max(0.0, now - last_end)
+                last_end = now
+                if self._closed:
+                    return
+                continue
+            if task is None:
+                return
+            seq, text, orig_start, orig_end = task
+            try:
+                if self._engine._cancelled():
+                    raise RuntimeError("用户取消了")
+                # ⚠️⚠️ **等本机 TTS 就绪 —— 在这里等，不在主线程等**（2026-12-01）——
+                #
+                # 为什么要挪：**主线程要同时跑 ASR+翻译**（生产者）⇒ 如果在
+                # 主线程等 TTS 就绪，那段等待就是**纯浪费**（生产者白等）。
+                #
+                # ⇒ 挪到**消费线程**：等 TTS 的这段时间，**生产者照跑** ⇒
+                # 译文照常产出、照常排队 ⇒ TTS 一就绪就能开声。
+                #
+                # ⚠️ **必须在任何合成请求**之前等（2026-11-27 实测）——
+                #    不等的话 ``get_session()`` 会抢先拿到**对端板子**的 TTS ⇒
+                #    那个对端 worker 的 session 没加载 ⇒ 「session not loaded」。
+                if not self._tts_ready:
+                    self._tts_ready = True
+                    _wt0 = time.time()
+                    # ⚠️ **set_phase=False**（2026-12-01）—— 阶段名归
+                    #    **生产者**所有 ⇒ 消费线程不抢 ⇒ 页面上的阶段名
+                    #    **不闪烁**；而且生产者照跑 ⇒ 「识别中（同时合成
+                    #    语音）」期间**进度照走** ⇒ 比「等语音模型就绪」更
+                    #    有用（用户看到的是「在动」，不是「在等」）。
+                    self._engine._wait_local_tts(self._job, set_phase=False)
+                    with self._lock:
+                        self._wait_sec = time.time() - _wt0
+                _t0 = time.time()
+                _st: Dict[str, Any] = {}
+                pcm, sr = synthesize_pcm(
+                    text=text,
+                    language=self._tts_lang or "auto",
+                    speaker=self._job.speaker,
+                    ref_speaker=self._job.ref_speaker,
+                    volume=0.6,
+                    stats=_st,
+                )
+                _wall = time.time() - _t0
+                arr = np.frombuffer(pcm, dtype="<f4")
+                # ⚠️ **裁掉 TTS 自带的首尾静音**（见 ``_trim_silence``）——
+                # 否则配音会比字幕慢半拍。
+                arr = _trim_silence(arr, sr)
+                dur = len(arr) / float(max(1, sr))
+                with self._lock:
+                    self._items[seq] = (orig_start, orig_end, dur, arr)
+                    self._done += 1
+                    self._busy_sec += _wall
+                    self._rate = int(sr)
+                    # ⚠️ **每句的耗时证据**（与顺序合成**同一个口径**）——
+                    #    「合成慢」到底是**模型慢**还是**排队白等**？
+                    _tt = self._job.timings.get("tts_per_sentence")
+                    if not isinstance(_tt, list):
+                        _tt = []
+                    _tt.append({
+                        "chars": len(text),
+                        "wall_sec": round(_wall, 3),
+                        "audio_sec": round(dur, 3),
+                        "infer_sec": round(float(_st.get("infer_sec") or 0.0), 3),
+                        "waited_sec": round(float(_st.get("waited_sec") or 0.0), 3),
+                        "retries": int(_st.get("retries") or 0),
+                    })
+                    self._job.timings["tts_per_sentence"] = _tt
+                # ⚠️ **报一次真实进度**（2026-12-01）—— 排空阶段页面上的
+                #    进度条**不能是死数字**（用户报：「一直显示合成语音中
+                #    50%」⇒ 以为卡死了）。
+                self._notify_progress()
+                if not self._first_task_at:
+                    self._first_task_at = _t0
+                last_end = time.time()
+            except BaseException as exc:  # noqa: BLE001 —— 记下来，抛回主线程
+                with self._lock:
+                    if self._error is None:
+                        self._error = exc
+                return
+
+
 class DubEngine:
     """配音导出的作业管理器（单例）。
 
@@ -1213,7 +1598,7 @@ class DubEngine:
 
         threading.Thread(target=_run, name="dub-tts-ensure", daemon=True).start()
 
-    def _wait_local_tts(self, job: DubJob) -> bool:
+    def _wait_local_tts(self, job: DubJob, set_phase: bool = True) -> bool:
         """等**本板**的 TTS 实例就绪（合成之前**必须**等）。
 
         ⚠️ **为什么必须等**（实测 2026-11-27）：
@@ -1230,6 +1615,14 @@ class DubEngine:
 
         ⇒ 而且**必须用本机的**：对端的 TTS 要把文字发过网络、把 PCM 拉回来
         ⇒ 又慢又不稳（同传那边早就因此规定「语音必须本机出」）。
+
+        ⚠️ **``set_phase=False``**（2026-12-01）—— **消费线程**调用时传它
+        ⇒ **不改阶段名/进度**。
+        ⇒ 原因：流水线里**阶段名归生产者（主线程）所有** ⇒ 消费线程要是
+        也去写「等语音模型就绪」⇒ 会把「识别中（同时合成语音）」**盖掉**
+        ⇒ 两个线程**来回抢**阶段名 ⇒ 页面上的字**闪烁**。
+        ⇒ 等 TTS 的时候生产者**照跑** ⇒ 阶段名「识别中（同时合成语音）」
+        **既准确又有进度** ⇒ 比「等语音模型就绪」更有用。
 
         Returns ``True`` = 本机有 TTS；``False`` = 超时（继续，退回
         ``get_session()`` 给的那个，可能是对端的）。
@@ -1260,7 +1653,8 @@ class DubEngine:
                     "借用了对端板子的算力（会慢一些）".format(
                         _DUB_WAIT_LOCAL_TTS_SEC))
                 return False
-            self._set_phase(job, "等语音模型就绪", 0.5)
+            if set_phase:
+                self._set_phase(job, "等语音模型就绪", 0.5)
             if self._cancelled():
                 raise RuntimeError("用户取消了")
             time.sleep(1.0)
@@ -1270,6 +1664,7 @@ class DubEngine:
     # ------------------------------------------------------------------ #
     def _run(self, job: DubJob) -> None:
         tmp_dir = None
+        _t = time.time()
         try:
             # ---------- ⓪ 页面上的识别在跑？⇒ 拒（互斥） ------------------ #
             # ⚠️ **不掐断它，也不等它**（2026-11-27 用户要求：严格互斥）。
@@ -1285,7 +1680,9 @@ class DubEngine:
             if job.kind == "video":
                 self._set_phase(job, "拆音轨", 0.02)
                 audio_wav = tmp_dir / "track.wav"
+                _t0 = time.time()
                 origin_sec, track_dur = split_audio_track(src, audio_wav)
+                job.timings["split_track_sec"] = time.time() - _t0
                 asr_source = audio_wav
 
             # ---------- ② ASR + 翻译 ------------------------------------ #
@@ -1303,23 +1700,79 @@ class DubEngine:
             #    一条完成信息「配音完成（12.34 s · 音频 15.1 s · 12 句）…」
             #    ⇒ 「音频 15.1 s」这一项就是它（与识别那条同一个口径）。
             job.duration_sec = float(_dur or 0.0)
-            sentences = self._reuse_page_result(job, src, _dur)
-            if sentences:
-                self._set_phase(job, "复用识别结果", 0.05)
-            else:
-                self._set_phase(job, "识别中", 0.05)
-                sentences = self._run_asr(job, asr_source)
+
+            # ---------- ② ASR + 翻译 ＋ ③ TTS（**流水线，并行**）---------- #
+            #
+            # ⚠️⚠️ **等本机 TTS 就绪**放在**消费线程**里
+            #    （``_DubTtsStage._worker``）—— 不放这里！
+            #
+            # 为什么：**主线程要同时跑 ASR+翻译**（生产者）⇒ 如果在主线程
+            # 等 TTS 就绪，那段等待就是**纯浪费**（生产者白等）。
+            # ⇒ 挪到消费线程 ⇒ 等 TTS 的这段时间**生产者照跑**。
+            #
+            # ⚠️ **但「等」必须在任何合成请求之前**（2026-11-27 实测）——
+            #    不等的话 ``get_session()`` 会抢先拿到**对端板子**的 TTS ⇒
+            #    那个对端 worker 的 session 没加载 ⇒ 「session not loaded」。
+            stage = _DubTtsStage(self, job, self._tts_language(job.target_lang),
+                                 progress_cb=self._on_tts_progress)
+            stage.start()
+            try:
+                # ⚠️ **优先复用页面上已经跑过的那次识别** —— 同一个源文件、
+                # 从头跑到尾、还带译文 ⇒ 直接拿它的句子 ⇒ **不用再识别一遍**。
+                _t0 = time.time()
+                sentences = self._reuse_page_result(job, src, _dur)
+                job.timings["asr_translate_sec"] = time.time() - _t0
+                job.timings["asr_reused"] = 1.0 if sentences else 0.0
+                if sentences:
+                    self._set_phase(job, "复用识别结果", 0.05)
+                    # ⇒ 复用路径：句子**一次性**拿到 ⇒ 一次性提交
+                    # （没有流水线收益，但走**同一条**组装路径）。
+                    self._submit_all(stage, sentences, origin_sec)
+                else:
+                    self._set_phase(job, "识别中（同时合成语音）", 0.05)
+                    _t0 = time.time()
+                    sentences = self._run_asr(job, asr_source, stage=stage,
+                                              origin_sec=origin_sec)
+                    job.timings["asr_translate_sec"] = time.time() - _t0
+                    job.timings["asr_reused"] = 0.0
+            finally:
+                # ⚠️ **哨兵排在队尾** ⇒ 已投递的句子都会做完。
+                stage.close()
+                # ⚠️ **生产者投递完了** ⇒ 记下这一刻（算重叠用）。
+                stage.mark_producer_done(
+                    producer_sec=job.timings.get("asr_translate_sec", 0.0))
+            # ⚠️ **阶段名切到「合成语音中」**（2026-12-01）——
+            #    ASR 已经跑完（生产者结束）⇒ 接下来是**合成**在跑（队列在排空）。
+            #    ⚠️ **必须在这之前切** ⇒ 否则整个排空期（~190 s）页面上一直
+            #    显示「识别中（同时合成语音）」⇒ 用户以为还在识别 ⇒ 以为卡住了。
+            #
+            # ⚠️⚠️ **这里只设「起点」**（0.5）—— 排空期的**真实进度**由
+            #    ``_on_tts_progress``（每合成完一句报一次）推进到 0.84
+            #    ⇒ **不再一直卡在 50%**（用户 2026-12-01 报：「合成语音中
+            #    50%」一直不动 ⇒ 以为卡死）。
+            self._set_phase(job, "合成语音中", 0.5)
+            # ⚠️ **等合成队列排空**（异常在这里抛回主线程 ⇒ 作业失败）。
+            stage.join()
             if not sentences:
                 raise RuntimeError(
                     "没有识别出任何能翻译的句子（翻译模型没起来？源文件有声音吗？）")
             job.sentences = sentences
 
-            # ---------- ③ TTS ------------------------------------------- #
-            # ⚠️ **先等本机的 TTS 就绪** —— 不等的话 ``get_session()`` 会
-            #    抢先拿到**对端板子**的 TTS ⇒ 那个对端 worker 的 session
-            #    没加载 ⇒ 「session not loaded」（实测 2026-11-27）。
-            self._wait_local_tts(job)
-            self._set_phase(job, "合成语音中", 0.55)
+            # ⚠️ **流水线的耗时事实**（由 TTS 段自己写进 job.timings）——
+            #   * ``tts_busy_sec``         —— 真正在合成的时间；
+            #   * ``tts_idle_sec``         —— **队列空等**（翻译还没产出下一句）；
+            #   * ``tts_stage_sec``        —— 合成段从起线程到排空的墙钟；
+            #   * ``pipeline_overlap_sec`` —— 两段**并行**的那部分墙钟；
+            #   * ``saved_by_overlap_sec`` —— 比「串行」省了多少。
+            LOG.info("dub: 流水线 ASR+翻译=%.1fs 合成忙=%.1fs 队列空等=%.1fs "
+                     "重叠=%.1fs（比串行省 %.1fs）",
+                     job.timings.get("asr_translate_sec", 0.0),
+                     job.timings.get("tts_busy_sec", 0.0),
+                     job.timings.get("tts_idle_sec", 0.0),
+                     job.timings.get("pipeline_overlap_sec", 0.0),
+                     job.timings.get("saved_by_overlap_sec", 0.0))
+
+            self._set_phase(job, "合成语音中", 0.85)
             # ⚠️ **视频**要按原句时间戳落位（音画/字幕同一时基）；
             # **纯音频**连续拼接即可。
             #
@@ -1327,8 +1780,8 @@ class DubEngine:
             # 全局变速比就是拿它当目标的（「让成品与原片等长」）⇒
             # 纯音频导出（不变速、不落位）⇒ 传 0。
             src_dur = _media_duration_sec(src) if job.kind == "video" else 0.0
-            pcm, sr, placements = self._synthesize(
-                job, sentences, align=(job.kind == "video"),
+            pcm, sr, placements = self._synthesize_from_stage(
+                job, sentences, stage, align=(job.kind == "video"),
                 origin_sec=origin_sec, target_len=src_dur)
 
             # ⚠️⚠️ **音轨补齐到源长**（2026-11-30 用户要求「配音与原生等长」）——
@@ -1352,9 +1805,11 @@ class DubEngine:
                         pcm = arr.astype("<f4").tobytes()
 
             # ---------- ④ 落盘（音频） ----------------------------------- #
-            self._set_phase(job, "保存音频文件", 0.85)
+            self._set_phase(job, "保存音频文件", 0.86)
             out_audio = self._output_path(job, ".wav")
+            _t0 = time.time()
             write_wav(out_audio, pcm, sr)
+            job.timings["write_wav_sec"] = time.time() - _t0
             job.audio_path = str(out_audio)
             # ⚠️ **登记进产物清单**（2026-11-28）—— 页面上的下拉列表靠它
             #    ⇒ 清单落盘 ⇒ **重启不消失**。
@@ -1364,8 +1819,11 @@ class DubEngine:
             # ---------- ⑤ 视频：烧双字幕 + 重新封装 ---------------------- #
             if job.kind == "video":
                 self._set_phase(job, "烧字幕并重新封装", 0.88)
+                _t0 = time.time()
                 self._render_video(job, src, out_audio, pcm, sr, sentences,
                                    placements, origin_sec)
+                job.timings["render_video_sec"] = time.time() - _t0
+            job.timings["total_sec"] = time.time() - _t
             self._set_phase(job, "完成", 1.0)
             job.state = "done"
             job.message = "完成"
@@ -1410,6 +1868,44 @@ class DubEngine:
         job.progress = float(max(0.0, min(1.0, progress)))
         job.message = phase
 
+    # ------------------------------------------------------------------ #
+    # **合成段的真实进度**（2026-12-01）
+    # ------------------------------------------------------------------ #
+    def _on_tts_progress(self, job: "DubJob", done: int, total: int) -> None:
+        """TTS 段每合成完一句 ⇒ 报一次**真实进度**。
+
+        ⚠️⚠️ **为什么必须有它**（用户 2026-12-01 报）——
+        排空阶段（~190 s）原先**没有任何进度来源** ⇒ 页面上的进度条一直
+        停在「合成语音中 50%」⇒ **用户以为卡死了**。
+
+        ⚠️ **区间怎么分的**：
+
+        | 区间 | 阶段 | 依据 |
+        |---|---|---|
+        | 0.02 → 0.50 | 识别中（同时合成语音） | ASR 的轮次（生产者还没结束） |
+        | **0.50 → 0.84** | **合成语音中 N/M 句** | **本方法**：已合成 N / 共 M 句 |
+        | 0.85 → 0.87 | 合成语音中 / 保存音频文件 | 变速 + 落位 + 拼轨（很快） |
+        | 0.88 → 0.99 | 烧字幕并重新封装 | 逐帧进度（本来就有） |
+        | 1.00 | 完成 | |
+
+        ⇒ 排空期的进度**每合成完一句就往前跳一格** ⇒ 用户看得见在动。
+        """
+        if job is None:
+            return
+        try:
+            total_i = int(total)
+            done_i = int(done)
+        except (TypeError, ValueError):
+            return
+        if total_i <= 0:
+            return
+        frac = max(0.0, min(1.0, float(done_i) / float(total_i)))
+        # ⚠️ **阶段名带上句数** ⇒ 用户不只知道百分比，还知道「还要几句」。
+        #    ⚠️ **不带内层括号** ⇒ 前端会自己拼「（百分比%）」⇒ 避免
+        #    出现「合成语音中（12/47 句）（57%）」这种双括号。
+        self._set_phase(job, "合成语音中 {}/{} 句".format(done_i, total_i),
+                        0.5 + 0.34 * frac)
+
     def _output_path(self, job: DubJob, suffix: str) -> Path:
         """``<源文件名>_<目标语言>_<音色><后缀>``，落在**产物目录**里。
 
@@ -1434,13 +1930,22 @@ class DubEngine:
     # ------------------------------------------------------------------ #
     # ASR + 翻译
     # ------------------------------------------------------------------ #
-    def _run_asr(self, job: DubJob, source: Path) -> List[DubSentence]:
+    def _run_asr(self, job: DubJob, source: Path,
+                 stage: Optional["_DubTtsStage"] = None,
+                 origin_sec: float = 0.0) -> List[DubSentence]:
         """跑一遍 ASR + 翻译，把「原文 + 译文 + 时间」收回来。
 
         ⚠️ **旁听翻译服务的结果**（``set_result_listener``）—— 那是**唯一**
         一份「原文 + 译文 + 时间」都齐的数据（句级翻译的载荷里三项都有）。
 
         ⚠️ **不改动翻译服务的行为** —— 监听器只是**多一个观察者**。
+
+        ⚠️⚠️ **``stage`` 不为 None ⇒ 走流水线**（2026-12-01）——
+        翻译回调**一收到**句子就**判一次 + 提交**给 TTS 段 ⇒
+        **合成与识别/翻译并行**（ASR+翻译在 npu0、TTS 在 npu1 ⇒ 不争抢）。
+
+        ⚠️ **判据必须与最终列表**用**同一份**（``_judge_sentence``）——
+        否则「没翻出来的句子」会被拿原文去念（英文音色念中文）。
         """
         from wdnapps_audio_chat.cards.qwen3_asr.service import get_asr_service
         from wdnapps_audio_chat.cards.qwen3_asr.translation import (
@@ -1452,6 +1957,15 @@ class DubEngine:
         tr = get_translation_service()
         collected: Dict[int, DubSentence] = {}
         stream_id = ""
+        # ⚠️ **流水线**用的三个局部量（2026-12-01）——
+        #   * ``accepted`` —— **最终进导出的句子**（顺序 = 出现顺序）⇒
+        #     它的下标就是 TTS 段用的 ``seq``；
+        #   * ``untranslated`` —— 「没翻出来」的计数（用 list 是为了在
+        #     闭包里能改）；
+        #   * ``_src_lang/_tgt_lang`` —— 判据要用的语言对。
+        accepted: List[DubSentence] = []
+        untranslated = [0]
+        _src_lang, _tgt_lang = _lang_pair(job)
 
         # ⚠️⚠️ **停顿表**（2026-12-01）——
         #
@@ -1487,13 +2001,36 @@ class DubEngine:
             src_text = str(payload.get("source") or "")
             start = payload.get("start_sec")
             end = payload.get("end_sec")
-            collected[idx] = DubSentence(
-                orig=src_text,
-                trans=text,
-                start_sec=float(start) if start is not None else -1.0,
-                end_sec=float(end) if end is not None else -1.0,
-                status=str(payload.get("status") or "done"),
+            status = str(payload.get("status") or "done")
+            if stage is None:
+                collected[idx] = DubSentence(
+                    orig=src_text,
+                    trans=text,
+                    start_sec=float(start) if start is not None else -1.0,
+                    end_sec=float(end) if end is not None else -1.0,
+                    status=status,
+                )
+                return
+            # ⚠️⚠️ **流水线**（2026-12-01）——**一收到就判、就提交**。
+            #
+            # ⚠️ **判据用** `_judge_sentence`（**与最终列表同一份**）——
+            #    否则「没翻出来」的句子会被拿原文去念。
+            _s, _need, _untrans = _judge_sentence(
+                _src_lang, _tgt_lang, orig=src_text, trans=text,
+                status=status,
+                start_sec=(float(start) if start is not None else -1.0),
+                end_sec=(float(end) if end is not None else -1.0),
             )
+            if _s is None:
+                return          # 整句丢掉（碎片 / 空译文 / 时间不对）
+            _seq = len(accepted)
+            accepted.append(_s)
+            if _untrans:
+                untranslated[0] += 1
+            if _need:
+                stage.submit(_seq, _s.trans,
+                             origin_sec + float(_s.start_sec),
+                             origin_sec + float(_s.end_sec))
 
         tr.set_result_listener(_on_result)
         try:
@@ -1599,7 +2136,14 @@ class DubEngine:
                     # 进度：识别阶段按轮次估，翻译阶段按收到的句子数估
                     rounds = int(snap.get("round_count") or 0)
                     if busy and rounds:
-                        self._set_phase(job, "识别中",
+                        # ⚠️ **阶段名要跟「有没有流水线」一致**（2026-12-01）——
+                        #    流水线跑的时候（TTS 在另一条线程上并行合成），
+                        #    这里若还写「识别中」⇒ 会把 :meth:`_run` 刚设的
+                        #    「识别中（同时合成语音）」**盖掉** ⇒ 页面上看不出
+                        #    流水线在生效 ⇒ 容易误判成没生效。
+                        _phase = ("识别中（同时合成语音）"
+                                  if stage is not None else "识别中")
+                        self._set_phase(job, _phase,
                                         min(0.5, 0.05 + rounds / 400.0))
                 if not busy and depth == 0:
                     if quiet_since and (time.time() - quiet_since) > 2.0:
@@ -1613,7 +2157,37 @@ class DubEngine:
             # ⚠️ **一定要摘掉监听器** —— 它挂在**全局单例**（翻译服务）上
             # ⇒ 留着的话，后面的译文也会往这个（已经结束的）作业里塞。
             tr.clear_result_listener()
+        # ⚠️ **流水线**（2026-12-01）⇒ 句子是**回调里**就判好、提交好的
+        # ⇒ 这里**直接交出去**（不要再筛一遍 —— 筛了会与提交的顺序脱节）。
+        if stage is not None:
+            if untranslated[0]:
+                job.warnings.append(
+                    "{} 句没翻出来（模型没给出译文）⇒ 这些句子只有原文，"
+                    "没有译文也没有配音".format(untranslated[0]))
+                LOG.info("dub: %d 句没翻出来 ⇒ 只保留原文（不冒充译文）",
+                         untranslated[0])
+            return accepted
         return self._collect_sentences(job, collected)
+
+    def _submit_all(self, stage: "_DubTtsStage",
+                    sentences: Sequence[DubSentence],
+                    origin_sec: float = 0.0) -> None:
+        """把**一整批**句子提交给 TTS 段（**复用页面识别结果**那条路用）。
+
+        ⚠️ **为什么单独一个方法**（而不是复用回调那条路）——
+        复用路径的句子是**一次性**拿到的（``batch_results``）⇒ 没有
+        「边翻边合成」的收益 ⇒ 一次性提交即可。
+
+        ⚠️ **seq = 句子在列表里的下标** ⇒ 与
+        :meth:`_synthesize_from_stage` 的 ``items`` 索引**一一对应**。
+        """
+        for seq, s in enumerate(sentences):
+            text = (s.trans or "").strip()
+            if not text:
+                continue        # 没译文的 ⇒ 不合成
+            stage.submit(seq, text,
+                         origin_sec + float(s.start_sec),
+                         origin_sec + float(s.end_sec))
 
     def _collect_sentences(self, job: DubJob,
                             collected: Dict[int, DubSentence]
@@ -1628,24 +2202,24 @@ class DubEngine:
         TTS 不念它、界面标「（未翻译）」。
 
         ⚠️ **只有标点的碎片直接丢掉**（同批次缓存的口径）⇒ TTS 不会去念「。」
+
+        ⚠️⚠️ **判据统一走** :func:`_judge_sentence`（2026-12-01）——
+        流水线的「早合成」用的是**同一个函数** ⇒ 两边口径**永远一致**
+        ⇒ 不会出现「字幕里有、配音里没有」（或反过来）的错位。
         """
         out: List[DubSentence] = []
         untranslated = 0
         src, tgt = _lang_pair(job)
         for idx in sorted(collected):
             s = collected[idx]
-            if not s.trans:
+            judged, _need, _untrans = _judge_sentence(
+                src, tgt, orig=s.orig, trans=s.trans, status=s.status,
+                start_sec=s.start_sec, end_sec=s.end_sec)
+            if judged is None:
                 continue
-            if s.start_sec < 0:
-                continue
-            if s.end_sec <= s.start_sec:
-                s.end_sec = s.start_sec + _MIN_CUE_SEC
-            if not _has_content(s.trans):
-                continue
-            if not _is_real_translation(s.orig, s.trans, s.status, src, tgt):
-                s.trans = ""
+            if _untrans:
                 untranslated += 1
-            out.append(s)
+            out.append(judged)
         if untranslated:
             # ⚠️ **说清楚** —— 用户得知道「导出里有几句没有译文」。
             job.warnings.append(
@@ -1761,25 +2335,17 @@ class DubEngine:
                 en = float(r.get("end_sec"))
             except (TypeError, ValueError):
                 continue
-            if st < 0:
-                continue
-            if en <= st:
-                en = st + _MIN_CUE_SEC
-            # ⚠️ **只有标点的碎片不进导出**（同批次缓存的口径）。
-            if not _has_content(trans):
-                continue
-            # ⚠️⚠️ **「没翻出来」不许冒充译文**（2026-11-30 修）——
-            #
-            # ⚠️ **批次缓存只记「成功的译文」**（``translation.py::_remember``）
-            # ⇒ 失败的句子**根本不在这里** ⇒ 这条路默认就是干净的。
-            # ⇒ 但**「源语==目标语」的透传**（ASR 把中文判成 English 时）
-            # 仍可能把中文塞进来 ⇒ 这里补一道**同样的判据**（口径一致）。
             status = str(r.get("status") or "done")
-            if not _is_real_translation(orig, trans, status, src_lang, tgt_lang):
-                trans = ""
+            # ⚠️⚠️ **判据统一走** :func:`_judge_sentence`（2026-12-01）——
+            # 与「流水线早合成」「最终列表」**同一份** ⇒ 三边口径一致。
+            _s, _need, _untrans = _judge_sentence(
+                src_lang, tgt_lang, orig=orig, trans=trans, status=status,
+                start_sec=st, end_sec=en)
+            if _s is None:
+                continue
+            if _untrans:
                 untranslated += 1
-            out.append(DubSentence(orig=orig, trans=trans,
-                                   start_sec=st, end_sec=en, status=status))
+            out.append(_s)
         if not out:
             return []
         if untranslated:
@@ -1818,7 +2384,11 @@ class DubEngine:
                     align: bool, origin_sec: float,
                     target_len: float = 0.0
                     ) -> Tuple[bytes, int, List[Tuple[float, float, float]]]:
-        """逐句合成译文 ⇒ 拼成一条音轨。
+        """逐句合成译文 ⇒ 拼成一条音轨（**顺序**合成 —— 不走流水线）。
+
+        ⚠️ **这是「顺序」那条路**（复用页面那次识别结果时走它；回归脚本
+        也直接调它）⇒ **签名与行为都保持原样**。
+        ⇒ 流水线那条路见 :meth:`_synthesize_from_stage`。
 
         ⚠️ **两种拼法**：
 
@@ -1832,37 +2402,60 @@ class DubEngine:
         返回 ``(pcm, sample_rate, placements)``，``placements`` 是
         ``(原句起点, 译文起点, 译文终点)``（都是**容器时间轴**，秒）。
         """
+        items, item_of, rate = self._synthesize_sequential(
+            job, sentences, origin_sec=origin_sec)
+        return self._assemble_track(
+            job, sentences, items, item_of, rate,
+            align=align, origin_sec=origin_sec, target_len=target_len)
+
+    def _synthesize_from_stage(self, job: DubJob,
+                               sentences: Sequence[DubSentence],
+                               stage: "_DubTtsStage", *,
+                               align: bool, origin_sec: float,
+                               target_len: float = 0.0
+                               ) -> Tuple[bytes, int, List[Tuple[float, float, float]]]:
+        """**流水线**那条路：合成**已经在后台做完了** ⇒ 这里只组装。
+
+        ⚠️ **为什么可以这样做**（2026-12-01）：
+        变速比是**整条音轨**的性质 ⇒ 必须等**全部**句子的自然时长都知道
+        ⇒ 但「合成」本身可以**提前**做完（边翻边合成）⇒
+        **等待被藏进合成** ⇒ 两遍的算法**一个字都不用改**。
+        """
+        by_seq = stage.items
+        items: List[Tuple[float, float, float, Any]] = []
+        item_of: List[int] = []
+        for seq in range(len(sentences)):
+            got = by_seq.get(seq)
+            if got is None:
+                # ⚠️ **没译文 / 没合成**的那句 ⇒ 不占位置（零时长）。
+                item_of.append(-1)
+                continue
+            items.append(got)
+            item_of.append(len(items) - 1)
+        if not items:
+            raise RuntimeError("没有句子能合成")
+        return self._assemble_track(
+            job, sentences, items, item_of, stage.rate,
+            align=align, origin_sec=origin_sec, target_len=target_len)
+
+    def _synthesize_sequential(self, job: DubJob,
+                               sentences: Sequence[DubSentence], *,
+                               origin_sec: float
+                               ) -> Tuple[List[Any], List[int], int]:
+        """**顺序**逐句合成 ⇒ ``(items, item_of, rate)``。
+
+        * ``items`` —— ``(原句起点, 原句终点, 自然时长, arr)``；
+        * ``item_of`` —— 每句在 ``items`` 里的下标（**-1 = 没译文**，
+          不占位置）；
+        * ``rate`` —— TTS 的采样率。
+        """
         import numpy as np
 
         from app.core.audio.tts_bridge import synthesize_pcm
-        from wdnapps_audio_chat.cards.qwen3_asr.tempo import (
-            GlobalTempo, TEMPO_MAX, TEMPO_MIN, union_length,
-        )
 
         tts_lang = self._tts_language(job.target_lang)
         rate = 24000
-        # ⚠️⚠️ **placements 与 sentences 一一对应**（2026-11-30 修）——
-        #
-        # ``_render_video`` 拿 ``zip(sentences, placements)`` 配字幕 ⇒
-        # 少一个就会**整体错位**（第 i 句的字幕拿到第 i+1 句的时间）。
-        # ⇒ 没译文的句子也要**占一个位**（零时长）。
-        placements: List[Tuple[float, float, float]] = []
-        # ⚠️⚠️⚠️ **两遍**（2026-11-30 用户实测「逐句变速没法听」⇒ 改全局）——
-        #
-        #   ① **先按 TTS 自然语速**把全部句子合成出来（**不做任何变速**）
-        #      ⇒ 得到每句的自然时长；
-        #   ② 用这些时长**解出一个全局变速比**（整条音轨**共用**）⇒ 变速
-        #      ⇒ 再按「钉在原句起点」落位。
-        #
-        # ⚠️ **为什么必须两遍**：变速比是**整条音轨**的性质（要让成品与
-        # 原片等长），而每句的时长**合成完才知道** ⇒ 不先合成就没有
-        # 解比值的依据。
-        #
-        # ⚠️ **代价**：全部 PCM 要同时留在内存里（10 分钟 ≈ 70 MB）—— 可接受。
-        #
-        # ⚠️ **「有译文的句子」清单**：``(原句起点, 原句终点, 自然时长, arr)``。
         items: List[Tuple[float, float, float, Any]] = []
-        #: 每句 → ``items`` 下标（**-1 = 没译文**，不占位置）。
         item_of: List[int] = []
         for i, s in enumerate(sentences):
             if self._cancelled():
@@ -1878,16 +2471,19 @@ class DubEngine:
             # **另一半**（前面是屏幕上显示，这半是声音里念）。
             text = (s.trans or "").strip()
             if not text:
-                placements.append((orig_start, orig_start, orig_start))
                 item_of.append(-1)
                 continue
+            _tts0 = time.time()
+            _st: Dict[str, Any] = {}
             pcm, sr = synthesize_pcm(
                 text=text,
                 language=tts_lang or "auto",
                 speaker=job.speaker,
                 ref_speaker=job.ref_speaker,
                 volume=0.6,
+                stats=_st,
             )
+            _tts_wall = time.time() - _tts0
             rate = sr
             arr = np.frombuffer(pcm, dtype="<f4")
             # ⚠️ **裁掉 TTS 自带的首尾静音**（见 ``_trim_silence``）——
@@ -1896,10 +2492,92 @@ class DubEngine:
             dur = len(arr) / float(max(1, rate))
             items.append((orig_start, origin_sec + float(s.end_sec), dur, arr))
             item_of.append(len(items) - 1)
-            # ⚠️ **占位** —— 真正的落位在下面统一回填（要先知道全局比值）。
+            # ⚠️ **每句的耗时证据**（2026-12-01 加）——「合成慢」到底是
+            #    **模型慢**（infer_sec）还是**排队白等**（waited_sec）？
+            #    ⇒ 分开记，页面/回归都拿它做判据。
+            _tt = job.timings.get("tts_per_sentence")
+            if not isinstance(_tt, list):
+                _tt = []
+            _tt.append({
+                "chars": len(text),
+                "wall_sec": round(_tts_wall, 3),
+                "audio_sec": round(dur, 3),
+                "infer_sec": round(float(_st.get("infer_sec") or 0.0), 3),
+                "waited_sec": round(float(_st.get("waited_sec") or 0.0), 3),
+                "retries": int(_st.get("retries") or 0),
+            })
+            job.timings["tts_per_sentence"] = _tt
+        return items, item_of, rate
+
+    def _assemble_track(self, job: DubJob,
+                         sentences: Sequence[DubSentence],
+                         items: List[Tuple[float, float, float, Any]],
+                         item_of: List[int], rate: int, *,
+                         align: bool, origin_sec: float,
+                         target_len: float = 0.0
+                         ) -> Tuple[bytes, int, List[Tuple[float, float, float]]]:
+        """把合成好的 PCM **拼成一条音轨**（全局变速 + 按原句起点落位）。
+
+        ⚠️ **顺序合成与流水线共用这一段** ⇒ 两条路的**结果必须逐字节一致**
+        （回归脚本会比对）。
+
+        ⚠️⚠️⚠️ **两遍**（2026-11-30 用户实测「逐句变速没法听」⇒ 改全局）——
+        #
+        #   ① **先按 TTS 自然语速**把全部句子合成出来（**不做任何变速**）
+        #      ⇒ 得到每句的自然时长；
+        #   ② 用这些时长**解出一个全局变速比**（整条音轨**共用**）⇒ 变速
+        #      ⇒ 再按「钉在原句起点」落位。
+        #
+        # ⚠️ **为什么必须两遍**：变速比是**整条音轨**的性质（要让成品与
+        # 原片等长），而每句的时长**合成完才知道** ⇒ 不先合成就没有
+        # 解比值的依据。
+        #
+        # ⚠️ **代价**：全部 PCM 要同时留在内存里（10 分钟 ≈ 70 MB）—— 可接受。
+        """
+        import numpy as np
+
+        from wdnapps_audio_chat.cards.qwen3_asr.tempo import (
+            GlobalTempo, TEMPO_MAX, TEMPO_MIN, union_length,
+        )
+
+        # ⚠️⚠️ **placements 与 sentences 一一对应**（2026-11-30 修）——
+        #
+        # ``_render_video`` 拿 ``zip(sentences, placements)`` 配字幕 ⇒
+        # 少一个就会**整体错位**（第 i 句的字幕拿到第 i+1 句的时间）。
+        # ⇒ 没译文的句子也要**占一个位**（零时长）。
+        placements: List[Tuple[float, float, float]] = []
+        for i, s in enumerate(sentences):
+            orig_start = origin_sec + float(s.start_sec)
             placements.append((orig_start, orig_start, orig_start))
         if not items:
             raise RuntimeError("没有句子能合成")
+
+        # ⚠️ **TTS 阶段的汇总**（2026-12-01 加）——「合成慢」要能拆成
+        #    **模型真在算**（infer_sec）/ **排队白等**（waited_sec）/
+        #    **每句固定开销**（wall − audio）。
+        _per = job.timings.get("tts_per_sentence") or []
+        if isinstance(_per, list) and _per:
+            _wall = sum(float(x.get("wall_sec") or 0.0) for x in _per)
+            _aud = sum(float(x.get("audio_sec") or 0.0) for x in _per)
+            _inf = sum(float(x.get("infer_sec") or 0.0) for x in _per)
+            _wait = sum(float(x.get("waited_sec") or 0.0) for x in _per)
+            _rt = sum(int(x.get("retries") or 0) for x in _per)
+            job.timings["tts_total_sec"] = round(_wall, 3)
+            job.timings["tts_sentences"] = float(len(_per))
+            job.timings["tts_audio_sec"] = round(_aud, 3)
+            job.timings["tts_infer_sec"] = round(_inf, 3)
+            job.timings["tts_waited_sec"] = round(_wait, 3)
+            job.timings["tts_retries"] = float(_rt)
+            # ⚠️ **每句固定开销** = 墙钟 − 音频时长。
+            #    ⇒ 这是「句数越多越吃亏」的那笔账（每句都要重开一次推理）。
+            job.timings["tts_fixed_sec"] = round(_wall - _aud, 3)
+            job.timings["tts_fixed_per_sentence_sec"] = round(
+                (_wall - _aud) / float(len(_per)), 3)
+            job.timings["tts_rtf"] = round(_wall / _aud, 3) if _aud > 0 else 0.0
+            LOG.info("dub: TTS 汇总 wall=%.1fs 音频=%.1fs 固定开销=%.1fs "
+                     "(%.2fs/句) 重试=%d 次(白等 %.1fs)",
+                     _wall, _aud, _wall - _aud,
+                     (_wall - _aud) / float(len(_per)), _rt, _wait)
 
         # ---------- 纯音频：连续拼接（不变速）--------------------------- #
         if not align:
