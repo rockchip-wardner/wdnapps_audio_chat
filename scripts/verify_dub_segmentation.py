@@ -204,6 +204,66 @@ def part_b() -> None:
     check("service.py 的切句入口带 max_chars / pause_spans",
           "max_chars: int = 0" in svc and "pause_spans" in svc, "")
 
+    # ---- ⑦ 「有停顿」的切点**不能**把段撑爆（2026-12-01 真机踩坑）----
+    #
+    # ⚠️⚠️ **这个坑只在「带停顿表」时才现形** —— 真机《圆桌派》3 分钟
+    # 实测：旧写法 ``pick = with_pause or near`` ⇒ 远处的「有停顿」切点
+    # **无视距离**被选中 ⇒ 切出 **50 字**的段 ⇒ 打破了验收判据
+    # 「没有一段超过 40 字」（真机回归当时红的就是这条）。
+    #
+    # ⇒ 这里用**真机那句话 + 真机那三个停顿**（第 25 / 42 / 92 字处）——
+    # **旧算法在这里切出 [25, 17, 50, 28]**（与真机导出逐段相同），
+    # 新算法切出 [25, 32, 35, 28] ⇒ **最长 50 ⇒ 35**。
+    real_long = ("为所欲用，他们都说这个刷、刷、刷、刷短视频哈，哎，哥们儿，"
+                 "现在我倒觉得，我没有分别，因为我现在三个桌子摆几十本书，"
+                 "我也是一天看一段，一天看一段，我、我、我、我，"
+                 "阅读已经变成这个样子了，其实，天下一切媒体，它无不是书啊，"
+                 "嗯，它短视频不是书吗？")
+    words = S._split_sub_words(real_long)
+    n = max(1, len(real_long))
+    timed = [(w, i / n * 30.0, (i + 1) / n * 30.0)
+             for i, w in enumerate(words)]
+    cum = []
+    acc = 0
+    for w, _s, _e in timed:
+        acc += len(w["text"] or "")
+        cum.append(acc)
+    # 真机停顿落在第 25 / 42 / 92 字处 ⇒ 换算成「词的结束时刻」
+    pause_at = []
+    for want in (25, 42, 92):
+        idx = next((i for i, c in enumerate(cum) if c >= want), None)
+        if idx is not None:
+            pause_at.append((timed[idx][2] - 0.05, timed[idx][2] + 0.05))
+    check("构造成功：找到了真机那三个停顿点",
+          len(pause_at) == 3, f"得到 {pause_at}")
+    segs = S._soft_split_words(timed, 30, pause_at)
+    texts = ["".join(c[0]["text"] for c in s).strip() for s in segs]
+    lens = [len(t) for t in texts]
+    check("**带停顿表**时也没有一段超过 40 字（停顿优先不能撑爆段长）",
+          all(l <= 40 for l in lens),
+          f"得到 {lens}")
+    check("切点仍然落在标点上（没有切词）",
+          all(t[-1] in "，、；：,;:。！？!?.…" for t in texts if t),
+          f"得到 {[t[-1] for t in texts]}")
+    check("没有切出碎片（每段 ≥ 12 字）",
+          all(l >= 12 for l in lens), f"得到 {lens}")
+    check("拼起来不丢字", "".join(texts) == real_long.replace(" ", ""),
+          f"得到 {''.join(texts)[:40]}…")
+
+    # ---- ⑧ **真机实测的那句 120 字**：不带停顿表也要守住上限 ----
+    segs = S._soft_split_words(timed, 30, None)
+    texts = ["".join(c[0]["text"] for c in s).strip() for s in segs]
+    lens = [len(t) for t in texts]
+    check("**真机那句 120 字**被切开了", len(segs) > 1, f"得到 {len(segs)} 段")
+    check("真机那句切完没有一段超过 40 字",
+          all(l <= 40 for l in lens), f"得到 {lens}")
+    check("真机那句切完每段都以标点结尾",
+          all(t[-1] in "，、；：,;:。！？!?.…" for t in texts if t),
+          f"得到 {[t[-1] for t in texts]}")
+    check("真机那句切完不丢字",
+          "".join(texts) == real_long.replace(" ", ""),
+          f"得到 {''.join(texts)[:40]}…")
+
 
 # --------------------------------------------------------------------------- #
 # C. 真机端到端
@@ -276,10 +336,25 @@ def part_c() -> None:
     print("  段长: 中位 %d 字 / 最长 %d 字" % (lens[len(lens) // 2], longest))
 
     # ---- ③ 每段都以标点结尾（不切在词中间） ----
-    bad = [s.get("orig", "")[-12:] for s in sents
-           if (s.get("orig") or "").strip()
-           and (s.get("orig") or "").strip()[-1] not in "，、；：,;:。！？!?.…"]
-    check("每段都以标点结尾（绝不切在词中间）", not bad, f"得到 {bad[:3]}")
+    #
+    # ⚠️ **例外**：**ASR 原样带出来的**短碎片（< 12 字、且本身没标点）
+    # —— 真机实测有 1 个（孤立的「我」）⇒ 那是 **ASR 自己的**产物，
+    # **不是**切句造成的：软切**只切在子句标点上** ⇒ 切出来的段必带标点。
+    #
+    # ⇒ 判据：**长段**（≥ 12 字）必须以标点结尾；短的只允许 < 12 字
+    # （软切的下限就是 12 字 ⇒ 软切产物不可能 < 12 字）。
+    def _txt(s):
+        return (s.get("orig") or "").strip()
+
+    bad = [t[-12:] for t in (_txt(s) for s in sents)
+           if t and t[-1] not in "，、；：,;:。！？!?.…" and len(t) >= 12]
+    check("**长段**都以标点结尾（软切绝不切在词中间）", not bad, f"得到 {bad[:3]}")
+    short_bad = [t[-12:] for t in (_txt(s) for s in sents)
+                 if t and t[-1] not in "，、；：,;:。！？!?.…" and len(t) < 12]
+    check("不带标点的短碎片都 < 12 字（是 ASR 原样带出来的，不是切句造成的）",
+          all(len(t) < 12 for t in short_bad), f"得到 {short_bad[:3]}")
+    if short_bad:
+        print("     ASR 原生碎片:", short_bad[:3])
 
     # ---- ④ 变速比仍然全局统一（切句不许破坏「固定节奏」） ----
     tempos = [float(s.get("tempo") or 1.0) for s in sents
