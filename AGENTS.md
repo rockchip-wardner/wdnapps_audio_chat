@@ -4198,6 +4198,21 @@ service**）。
 
 `scripts/verify_tts_session_owner.py` —— 「越权停止」与「只许本机」。
 
+### ④ ⚠️ **别的能力还没改**（2026-12-01 查清，未动手）
+
+「**视频目标定位**」卡（`wdnapps-video-analyzer` 仓）**仍在解析远端实例**
+（`LocateAnything-3b adopted`）⇒ 与新原则**不一致**。
+
+查清结论（细节见宿主仓 `AGENTS.md` 同名章节）：
+**是 `172.16.9.18` 上一个开着的浏览器 tab** 停在那一页、**保持着 WS**
+⇒ WS 的 **1 Hz 状态帧**调 `detector.snapshot()` ⇒ 每次都问一次
+「这个能力有没有实例」⇒ 于是每秒记一条 `REMOTE instance`。
+
+⚠️ **此刻并没有真在用对端算力**（`detector.enabled=false`、
+`session.state=idle`、`total_frames=0` ⇒ **一帧都没发过去**），
+但**真跑检测时帧会发到对端** ⇒ 详细的调用链与改法见宿主仓 `AGENTS.md`。
+⇒ **本轮按用户决定：只查清、暂不改**。
+
 ---
 
 ## ⚠️⚠️ 配音导出的**同卡第 2 份 TTS**（O1）：机器做完了，**板子用不上**（2026-12-01 实测）
