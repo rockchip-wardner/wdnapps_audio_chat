@@ -67,7 +67,10 @@ def part_a() -> None:
     _wait_calls = [m.start() for m in
                    re.finditer(r"_wait_local_tts\(", src)
                    if not src[max(0, m.start() - 8):m.start()].endswith("def ")]
-    _w0 = src.index("    def _worker(self)")
+    # ⚠️ **下界 = 消费者侧那个类**（``_DubTtsStage``）—— 2026-12-01（O1）
+    #    起「等 TTS 就绪」搬进了 ``_acquire_session()``（**也在**这个类里）
+    #    ⇒ 只框 ``def _worker`` 那一段会把合法的调用点判成「在主线程」。
+    _w0 = src.index("class _DubTtsStage")
     _w1 = src.index("class DubEngine")
     check("「等本机 TTS 就绪」**只在消费线程**里调（主线程不等）",
           bool(_wait_calls)
@@ -99,6 +102,17 @@ def part_a() -> None:
     # ⚠️ **消费线程不许抢阶段名** ⇒ 阶段名归生产者 ⇒ 不闪烁。
     check("消费线程等 TTS 时**不改**阶段名（set_phase=False）",
           "_wait_local_tts(self._job, set_phase=False)" in src)
+    # ⚠️⚠️ **O1（2026-12-01）：并行合成**——
+    #    并行**只能**靠「多个 worker 进程」（同一个 worker 的 RPC 执行器
+    #    是 ``max_workers=1`` ⇒ 一个 worker 同时只能跑一个推理）。
+    check("O1：合成时**指定用哪一份**会话（session=sess）",
+          "session=sess" in src)
+    check("O1：会话池**长了就加消费者线程**（_maybe_grow）",
+          "def _maybe_grow" in src and "_maybe_grow()" in src)
+    check("O1：消费线程**按索引领自己那一份**（_pool[idx]）",
+          "self._pool[idx]" in src)
+    check("O1：消费者有**上限**（不会无限开线程）",
+          "_DUB_MAX_TTS_CONSUMERS" in src)
 
 
 # --------------------------------------------------------------------------- #
@@ -110,8 +124,9 @@ def _fake_tts_factory(record, delay=0.05):
 
     def _fake(text="", language="auto", speaker="", ref_speaker="",
               volume=0.6, first_window_frames=0, busy_wait_sec=90.0,
-              stats=None):
-        record["calls"].append({"text": text, "at": time.time()})
+              stats=None, session=None):
+        record["calls"].append({"text": text, "at": time.time(),
+                                 "session": getattr(session, "idx", None)})
         if stats is not None:
             stats["retries"] = 0
             stats["waited_sec"] = 0.0
@@ -392,6 +407,64 @@ def part_f() -> None:
           "progress=%.3f" % job.progress)
 
 
+class _FakeSess:
+    """假的「绑定会话」—— 只有个 ``idx`` 用来分辨是哪一份。"""
+
+    def __init__(self, idx: int) -> None:
+        self.idx = idx
+
+
+def part_g() -> None:
+    section("G. O1：会话池有 2 份 ⇒ **两个消费者并行合成**")
+    import app.core.audio.tts_bridge as bridge
+    from wdnapps_audio_chat.cards.qwen3_asr.dub import (
+        DubEngine, DubJob, _DubTtsStage,
+    )
+
+    eng = _no_wait(DubEngine())
+    job = DubJob(id="p-g", kind="audio", source_path="/tmp/x.wav",
+                 source_name="x.wav", target_lang="en")
+
+    record = {"calls": []}
+    real_synth = bridge.synthesize_pcm
+    real_pool = bridge.tts_sessions
+    bridge.synthesize_pcm = _fake_tts_factory(record, delay=0.10)
+    # ⇒ 假装本机有 **2 份** TTS（npu1 上的第 1 份 + 第 2 份）。
+    bridge.tts_sessions = lambda: [_FakeSess(0), _FakeSess(1)]
+    try:
+        stage = _DubTtsStage(eng, job, "English")
+        stage.start()
+        n = 6
+        for i in range(n):
+            stage.submit(i, "Sentence %d" % i, float(i), float(i + 1))
+        stage.mark_producer_done(producer_sec=0.0)
+        t0 = time.time()
+        stage.close()
+        stage.join()
+        wall = time.time() - t0
+    finally:
+        bridge.synthesize_pcm = real_synth
+        bridge.tts_sessions = real_pool
+
+    used = sorted({c["session"] for c in record["calls"]})
+    check("6 句都合成过了", len(record["calls"]) == n,
+          "实际 %d 句" % len(record["calls"]))
+    check("**两份会话都被用上了**（真并行，不是串行拿同一份）",
+          used == [0, 1], "用到的会话 = %r" % (used,))
+    check("耗时统计记了「几个消费者 / 池子多大」",
+          job.timings.get("tts_consumers") == 2
+          and job.timings.get("tts_pool_size") == 2,
+          "timings=%s" % {k: v for k, v in job.timings.items()
+                          if k.startswith("tts_")})
+    check("墙钟**快于串行**（6 句 × 0.1 s 串行要 0.6 s）",
+          wall < 0.5, "墙钟 %.3f s" % wall)
+    # ⇒ 逐句耗时里应能看到「这句是哪个消费者干的」。
+    per = job.timings.get("tts_per_sentence") or []
+    check("逐句耗时记了「消费者编号」",
+          bool(per) and all("consumer" in r for r in per),
+          "%d 条记录" % len(per))
+
+
 def main() -> int:
     print("=" * 72)
     print("配音导出「翻译 → 合成」流水线 回归（2026-12-01）")
@@ -402,6 +475,7 @@ def main() -> int:
     part_d()
     part_e()
     part_f()
+    part_g()
     print("\n" + "=" * 72)
     if _FAILS:
         print("FAILED: %d 条断言没过" % len(_FAILS))

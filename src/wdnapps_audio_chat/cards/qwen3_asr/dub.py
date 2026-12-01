@@ -178,6 +178,12 @@ class DubQuotaError(Exception):
 #:    里说清楚。
 _DUB_WAIT_LOCAL_TTS_SEC = 180.0
 
+#: ⚠️ **合成消费者线程的上限**（2026-12-01，O1）—— 安全阀。
+#:
+#: ⇒ 实测同卡 2 份 ≈ 1.21×；再往上（第 3 份）收益很小且**抢内存带宽**
+#:   ⇒ 2~3 份足够 ⇒ 上限给 4（够用，且不会因为池子异常膨胀而失控）。
+_DUB_MAX_TTS_CONSUMERS = 4
+
 #: **超长的句要切到多长**（字符）—— 2026-12-01 用户拍板（方案 A+C，cap=30）。
 #:
 #: ⚠️ **为什么是 30**（真机《圆桌派》中间 3 分钟实测，31 句）：
@@ -946,9 +952,16 @@ class _DubTtsStage:
     **翻译队列被堵住** ⇒ 后面的句子出不来 ⇒ 反而更慢。
     ⇒ 所以是「回调只投递、后台线程消费」。
 
-    ⚠️ **一个 session 同时只能有一个推理在飞**（``LLMRPCSession`` 的
-    RPC 执行器是 ``ThreadPoolExecutor(max_workers=1)``）⇒ 这里**只有
-    一个**消费线程 ⇒ TTS 仍是**串行**的（与原来的行为一致）。
+    ⚠️⚠️ **一个 session 同时只能有一个推理在飞**（``LLMRPCSession`` 的
+    RPC 执行器是 ``ThreadPoolExecutor(max_workers=1)``）⇒ **单个 worker
+    进程**上的合成仍是**串行**的。
+
+    ⇒ **O1（2026-12-01）：并行靠「多个 worker 进程」，不靠多线程。**
+    同一个模型可以在**同一张卡**上跑多份（``max_replicas_per_card``），
+    每份 = 一个独立 worker = **独立的 NPU 上下文** ⇒ 真能并行。
+    ⇒ 这里按**会话池长度**开**多个消费线程**，每个线程**绑一份** worker。
+    ⇒ 实测同卡 2 份 ≈ **1.21×**（不是 2 卡并行的 1.85× —— 同卡要抢
+    带宽与内存带宽）。
     """
 
     def __init__(self, engine: "DubEngine", job: "DubJob",
@@ -982,7 +995,22 @@ class _DubTtsStage:
         #: 消费线程撞到的**异常**（要抛回主线程 ⇒ 作业失败）。
         self._error: Optional[BaseException] = None
         self._closed = False
-        self._thread: Optional[threading.Thread] = None
+        #: ⚠️⚠️ **消费线程列表**（2026-12-01，O1）—— 原来是**一个**
+        #: ``self._thread``；现在按**会话池长度**开**多个** ⇒ 并行合成。
+        self._threads: List[threading.Thread] = []
+        #: ⚠️⚠️ **本机 TTS 会话池**（O1）—— 每个元素是一个**绑定到某个
+        #: worker** 的 ``TtsSession``。
+        #: ⇒ **只增不减** ⇒ 已分配的「线程 ↔ worker」对应关系**不变**
+        #: ⇒ 线程 i 永远用 ``self._pool[i]``。
+        self._pool: List[Any] = []
+        #: ⚠️ **正在合成的线程数**（算「墙钟忙碌时间」用）。
+        self._active = 0
+        #: ⚠️ **墙钟忙碌时间**（秒）——「至少有一个线程在合成」的那段。
+        #: ⇒ 与 ``_busy_sec``（各线程耗时**之和**）**不是一回事**：
+        #:    N 个线程并行时，``_busy_sec`` 会**大于**墙钟时间。
+        self._wall_busy_sec = 0.0
+        #: ⚠️ **墙钟忙碌的起点**（``_active`` 从 0 变 1 的那一刻）。
+        self._busy_since = 0.0
         #: 时间戳（算重叠用）。
         self._started_at = 0.0
         self._first_task_at = 0.0
@@ -992,7 +1020,9 @@ class _DubTtsStage:
         self._producer_done_at = 0.0
         #: **生产者**跑多久（秒）—— 用来算「比串行省了多少」。
         self._producer_sec = 0.0
-        #: **本机 TTS 等过了没**（只等一次）。
+        #: ⚠️ **本机 TTS 等过了没**（只等一次）—— 2026-12-01（O1）起
+        #: 「等」这件事由**消费者 0** 在 ``_acquire_session()`` 里做 ⇒
+        #: 这个标志**不再用于跳过等待**，只留作**可观测状态**。
         self._tts_ready = False
         #: **等本机 TTS 就绪**花了多久（秒）。
         self._wait_sec = 0.0
@@ -1001,11 +1031,22 @@ class _DubTtsStage:
     # 对外
     # ------------------------------------------------------------------ #
     def start(self) -> None:
-        """起后台消费线程。"""
+        """起后台消费线程（**第一个**）。
+
+        ⚠️⚠️ **为什么只起一个**（O1）—— 第 2 份 TTS 是**导出启动时**在
+        **后台**拉起来的（要 ~30 s 才加载完）⇒ 一开始**只有 1 份**就绪。
+        ⇒ 第 1 个线程跑起来之后，每次干完一件事就问一次「池子长大了
+        吗」⇒ 长大了就**加线程** ⇒ **不用**在这里等第 2 份加载完。
+        """
         self._started_at = time.time()
-        self._thread = threading.Thread(
-            target=self._worker, name="dub-tts-stage", daemon=True)
-        self._thread.start()
+        with self._lock:
+            th = threading.Thread(
+                target=self._worker, args=(0,),
+                name="dub-tts-stage-0", daemon=True)
+            self._threads.append(th)
+            # ⚠️ **在锁内 start** ⇒ ``join()`` 拿到的线程**一定已启动**
+            #    （没启动就 join 会抛 RuntimeError）。
+            th.start()
 
     def submit(self, seq: int, text: str,
                orig_start: float, orig_end: float) -> None:
@@ -1018,9 +1059,14 @@ class _DubTtsStage:
         self._q.put((int(seq), text, float(orig_start), float(orig_end)))
 
     def close(self) -> None:
-        """不再接新活（**哨兵排在队尾** ⇒ 已投递的都会做完）。"""
-        self._closed = True
-        self._q.put(None)
+        """不再接新活（**每个消费者一个哨兵** ⇒ 已投递的都会做完）。"""
+        with self._lock:
+            self._closed = True
+            n = len(self._threads)
+        # ⚠️ **哨兵数 = 消费者数**（O1）—— 原来只有一个消费者 ⇒ 一个哨兵；
+        #    现在多个 ⇒ 每个消费者一个 ⇒ 谁拿哨兵谁退出。
+        for _ in range(max(1, n)):
+            self._q.put(None)
 
     def mark_producer_done(self, producer_sec: float = 0.0) -> None:
         """**生产者**（ASR+翻译）投递完了 ⇒ 记下这一刻 + 它跑了多久。
@@ -1073,6 +1119,17 @@ class _DubTtsStage:
         t["tts_idle_sec"] = round(_idle, 3)
         t["tts_stage_sec"] = round(_stage, 3)
         t["wait_local_tts_sec"] = round(self._wait_sec, 3)
+        # ⚠️⚠️ **O1（2026-12-01）：并行合成的事实**——
+        # * ``tts_consumers`` —— 实际有**几个**消费者线程（= 用了几份 worker）；
+        # * ``tts_wall_busy_sec`` —— 「至少一个线程在合成」的**墙钟**时长。
+        #
+        # ⚠️ **为什么两个都要**——``tts_busy_sec`` 是各线程耗时**之和**
+        # ⇒ N 个线程并行时它**大于**墙钟时间 ⇒ 单看它不知道「墙钟省了多少」。
+        # ⇒ 要看 ``tts_wall_busy_sec``（墙钟）才能算并行收益。
+        with self._lock:
+            t["tts_consumers"] = len(self._threads)
+            t["tts_pool_size"] = len(self._pool)
+            t["tts_wall_busy_sec"] = round(self._wall_busy_sec, 3)
         # ⚠️ **重叠** = 生产者还在跑的时候，消费侧也在干活的那段墙钟。
         _overlap = 0.0
         if self._producer_done_at and self._started_at:
@@ -1090,10 +1147,13 @@ class _DubTtsStage:
         t["saved_by_overlap_sec"] = round(max(0.0, _serial - _stage), 3)
 
     def join(self, timeout: float = 3600.0) -> None:
-        """等消费线程结束；**异常在这里抛回主线程**。"""
-        th = self._thread
-        if th is not None:
-            th.join(timeout=timeout)
+        """等**所有**消费线程结束；**异常在这里抛回主线程**。"""
+        with self._lock:
+            threads = list(self._threads)
+        deadline = time.time() + timeout
+        for th in threads:
+            remain = max(0.0, deadline - time.time())
+            th.join(timeout=remain)
             if th.is_alive():
                 raise RuntimeError("合成线程没有在 %.0f 秒内结束" % timeout)
         self._finished_at = time.time()
@@ -1132,11 +1192,128 @@ class _DubTtsStage:
     # ------------------------------------------------------------------ #
     # 内部
     # ------------------------------------------------------------------ #
-    def _worker(self) -> None:
-        """消费线程：取一句 → 合成 → 存结果。"""
+    def _refresh_pool(self) -> None:
+        """刷新「本机 TTS 会话池」（**只增不减**）。
+
+        ⚠️⚠️ **为什么只增不减**（O1）—— ``self._pool[i]`` 是**消费者 i
+        专属**的会话（绑定到某个 worker）⇒ 一旦分配就**不能换** ⇒
+        否则两个线程可能同时用同一个 worker ⇒ 并行变成串行 + 互相踩
+        （同一个 worker 同时只能跑一个推理）。
+        ⇒ 池子排序是**稳定的**（``list_sessions`` 按「本机优先 → 卡号
+        升序 → 副本号升序」排）⇒ 新增的实例只会**追加**在后面 ⇒ 已有
+        索引不会漂移。
+        """
+        try:
+            from app.core.audio.tts_bridge import tts_sessions
+            pool = tts_sessions()
+        except Exception as exc:  # noqa: BLE001 —— 拿不到就退回单份
+            LOG.debug("dub: 取 TTS 会话池失败: %s", exc)
+            return
+        if not pool:
+            return
+        with self._lock:
+            if len(pool) <= len(self._pool):
+                return
+            self._pool.extend(pool[len(self._pool):])
+            LOG.info("dub: TTS 会话池 %d → %d 份（并行合成）",
+                     len(self._pool), len(pool))
+
+    def _maybe_grow(self) -> None:
+        """会话池长大了 ⇒ **加一个消费线程**（并行合成）。
+
+        ⚠️ **为什么是「长到哪儿加到哪儿」**（O1）—— 第 2 份 TTS 是
+        **导出启动时后台**拉起来的（要 ~30 s 才加载完）⇒ 一开始**只有
+        1 份**就绪 ⇒ **不能**在 ``start()`` 里就按 2 开线程（那样第 2
+        个线程会空等）。
+        ⇒ 改成「**每干完一件事看一眼**」⇒ 第 2 份一就绪就自动加线程 ⇒
+        **零等待**。
+
+        ⚠️⚠️ **为什么 ``_closed`` **不**挡扩容**（2026-12-01 差点踩坑）——
+        ``_closed`` 的意思是「**不再接新活**」，**不是**「队列空了」。
+        ⇒ 生产者（ASR+翻译，46 s）通常**远早于**合成（190 s）结束 ⇒
+        ⇒ 合成队列里**还堆着几十句**时 ``close()`` 就已经被调了
+        ⇒ ⇒ 若拿 ``_closed`` 当「别扩容了」的闸门 ⇒ **恰好在最该并行
+        的那段时间里不并行** ⇒ 白做。
+        ⇒ 所以扩容**不看** ``_closed``；新消费者自己会取哨兵/空队列退出。
+
+        ⚠️ **池子没长 ⇒ 什么都不做** ⇒ 第 2 份没起来也不影响导出
+        （退化成原来的单份串行）。
+        """
+        with self._lock:
+            n_threads = len(self._threads)
+        if n_threads >= _DUB_MAX_TTS_CONSUMERS:
+            return
+        self._refresh_pool()
+        with self._lock:
+            if len(self._pool) <= len(self._threads):
+                return
+            if len(self._threads) >= _DUB_MAX_TTS_CONSUMERS:
+                return
+            idx = len(self._threads)
+            th = threading.Thread(
+                target=self._worker, args=(idx,),
+                name="dub-tts-stage-%d" % idx, daemon=True)
+            self._threads.append(th)
+            # ⚠️ **在锁内 start** ⇒ ``join()`` 拿到的线程**一定已启动**。
+            th.start()
+        LOG.info("dub: 加第 %d 个合成消费者（并行）", idx + 1)
+
+    def _acquire_session(self, idx: int) -> Any:
+        """消费者 ``idx`` 领自己的底层 TTS 会话（``None`` = 退回单例）。
+
+        ⚠️ **第 0 个消费者要等本机 TTS 就绪**（第一次加载 ~30 s）——
+        见 ``_wait_local_tts`` 那段注释（不等的话会拿到**对端板子**的
+        TTS ⇒ 「session not loaded」）。
+
+        ⚠️ **第 1 个及以后的消费者不用等** —— 它们是「池子长了」才开的
+        ⇒ 池子里的会话**一定是 running 的**（``list_sessions`` 只返回
+        running 的实例）。
+        """
+        if idx == 0:
+            _wt0 = time.time()
+            # ⚠️ **set_phase=False**（2026-12-01）—— 阶段名归**生产者**所有
+            #    ⇒ 消费线程不抢 ⇒ 页面上的阶段名**不闪烁**。
+            self._engine._wait_local_tts(self._job, set_phase=False)
+            with self._lock:
+                self._wait_sec = time.time() - _wt0
+                self._tts_ready = True
+        self._refresh_pool()
+        with self._lock:
+            if idx < len(self._pool):
+                return self._pool[idx]
+        # ⚠️ **拿不到就退回单例**（旧行为：按能力现查）⇒ 行为退化而不是
+        #    报错 ⇒ 第 2 份没起来也不影响导出。
+        return None
+
+    def _mark_active(self, delta: int) -> None:
+        """维护「正在合成的线程数」与**墙钟忙碌时间**。"""
+        now = time.time()
+        with self._lock:
+            self._active += delta
+            if self._active > 0:
+                if self._active == 1:
+                    self._busy_since = now
+            elif self._busy_since:
+                self._wall_busy_sec += now - self._busy_since
+                self._busy_since = 0.0
+
+    def _worker(self, idx: int = 0) -> None:
+        """消费线程：取一句 → 合成 → 存结果。
+
+        ⚠️ ``idx`` = 这个消费者在**会话池**里的位置 ⇒ 它**只用**
+        ``self._pool[idx]`` ⇒ **每个线程占一份 worker** ⇒ 真并行。
+        """
         import numpy as np
 
         from app.core.audio.tts_bridge import synthesize_pcm
+
+        try:
+            sess = self._acquire_session(idx)
+        except BaseException as exc:  # noqa: BLE001
+            with self._lock:
+                if self._error is None:
+                    self._error = exc
+            return
 
         last_end = time.time()
         while True:
@@ -1154,31 +1331,10 @@ class _DubTtsStage:
             if task is None:
                 return
             seq, text, orig_start, orig_end = task
+            self._mark_active(1)
             try:
                 if self._engine._cancelled():
                     raise RuntimeError("用户取消了")
-                # ⚠️⚠️ **等本机 TTS 就绪 —— 在这里等，不在主线程等**（2026-12-01）——
-                #
-                # 为什么要挪：**主线程要同时跑 ASR+翻译**（生产者）⇒ 如果在
-                # 主线程等 TTS 就绪，那段等待就是**纯浪费**（生产者白等）。
-                #
-                # ⇒ 挪到**消费线程**：等 TTS 的这段时间，**生产者照跑** ⇒
-                # 译文照常产出、照常排队 ⇒ TTS 一就绪就能开声。
-                #
-                # ⚠️ **必须在任何合成请求**之前等（2026-11-27 实测）——
-                #    不等的话 ``get_session()`` 会抢先拿到**对端板子**的 TTS ⇒
-                #    那个对端 worker 的 session 没加载 ⇒ 「session not loaded」。
-                if not self._tts_ready:
-                    self._tts_ready = True
-                    _wt0 = time.time()
-                    # ⚠️ **set_phase=False**（2026-12-01）—— 阶段名归
-                    #    **生产者**所有 ⇒ 消费线程不抢 ⇒ 页面上的阶段名
-                    #    **不闪烁**；而且生产者照跑 ⇒ 「识别中（同时合成
-                    #    语音）」期间**进度照走** ⇒ 比「等语音模型就绪」更
-                    #    有用（用户看到的是「在动」，不是「在等」）。
-                    self._engine._wait_local_tts(self._job, set_phase=False)
-                    with self._lock:
-                        self._wait_sec = time.time() - _wt0
                 _t0 = time.time()
                 _st: Dict[str, Any] = {}
                 pcm, sr = synthesize_pcm(
@@ -1188,6 +1344,9 @@ class _DubTtsStage:
                     ref_speaker=self._job.ref_speaker,
                     volume=0.6,
                     stats=_st,
+                    # ⚠️⚠️ **指定用哪一份**（O1）—— 绑到**这个线程专属**的
+                    #    worker ⇒ 多个线程 ⇒ 多份 worker ⇒ **真并行**。
+                    session=sess,
                 )
                 _wall = time.time() - _t0
                 arr = np.frombuffer(pcm, dtype="<f4")
@@ -1212,6 +1371,9 @@ class _DubTtsStage:
                         "infer_sec": round(float(_st.get("infer_sec") or 0.0), 3),
                         "waited_sec": round(float(_st.get("waited_sec") or 0.0), 3),
                         "retries": int(_st.get("retries") or 0),
+                        # ⚠️ **哪个消费者干的**（O1）—— 并行时能看出「是不是
+                        #    真分到了两个 worker」。
+                        "consumer": idx,
                     })
                     self._job.timings["tts_per_sentence"] = _tt
                 # ⚠️ **报一次真实进度**（2026-12-01）—— 排空阶段页面上的
@@ -1226,6 +1388,12 @@ class _DubTtsStage:
                     if self._error is None:
                         self._error = exc
                 return
+            finally:
+                self._mark_active(-1)
+            # ⚠️⚠️ **每干完一件事看一眼「池子长没长」**（O1）—— 第 2 份
+            #    TTS 加载完（约 30 s）⇒ 这时候自动加第 2 个消费者 ⇒
+            #    **不用**在开头等它。
+            self._maybe_grow()
 
 
 class DubEngine:
@@ -1597,6 +1765,97 @@ class DubEngine:
                 LOG.warning("dub: TTS 模型启动失败: %s", exc)
 
         threading.Thread(target=_run, name="dub-tts-ensure", daemon=True).start()
+        # ⚠️⚠️ **再拉一份**（O1：同卡第 2 份 TTS ⇒ 并行合成）。
+        self._ensure_tts_replica2()
+
+    def _ensure_tts_replica2(self) -> None:
+        """**后台**拉起**同一张卡上的第 2 份 TTS**（O1）。
+
+        ⚠️⚠️ **为什么要它**——「一个 worker 进程同时只能跑一个推理」
+        （``LLMRPCSession`` 的 RPC 执行器是 ``ThreadPoolExecutor
+        (max_workers=1)``）⇒ **同一个模型跑多份**（每份一个独立 worker
+        = 独立的 NPU 上下文）才能**真并行**。
+        ⇒ 实测同卡 2 份 ≈ **1.21×**（3 分钟片子 ⇒ TTS 段 191 s → ~158 s）。
+
+        ⚠️⚠️ **为什么在后台拉、而不是在合成前等**——模型加载要 ~30 s ⇒
+        挡在前面就是**纯浪费**。
+        ⇒ 利用 **ASR+翻译那 46 s** 的窗口 ⇒ 等它加载完，合成段正好用上。
+        ⇒ **第 1 个文件也不多花墙钟时间**（加载被 ASR 段掩盖）。
+
+        ⚠️⚠️ **为什么不用 ``compute.autostart``**——autostart 的 schema
+        只允许 ``{model, npu_index}`` ⇒ **表达不了**「同卡的第 2 份」
+        ⇒ ⇒ 这里按需拉起。
+        ⇒ 拉起来之后 worker **常驻**（不会退出）⇒ **之后的导出直接就能
+        用** ⇒ 只有**第 1 个文件**付这 30 s（且被 ASR 段掩盖）。
+
+        ⚠️ **失败不影响导出**——第 2 份起不来就退化成单份串行（旧行为）。
+        """
+        def _run() -> None:
+            try:
+                self._spawn_tts_replica2()
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("dub: 第 2 份 TTS 启动失败（不影响导出）: %s", exc)
+
+        threading.Thread(target=_run, name="dub-tts-replica2",
+                         daemon=True).start()
+
+    def _spawn_tts_replica2(self) -> None:
+        """真正把**第 2 份** TTS 拉起来（跑在后台线程里）。"""
+        from app.core.compute.registry import get_registry
+
+        reg = get_registry()
+        cap = "swcap_text_to_speech"
+
+        def _local_handles():
+            try:
+                return reg.list_sessions(cap, include_remote=False)
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("dub: 查本机 TTS 实例失败: %s", exc)
+                return []
+
+        # ① 已经有 ≥2 份 ⇒ 什么都不用做。
+        handles = _local_handles()
+        if len(handles) >= 2:
+            return
+
+        # ② 找 TTS 的 model_id。
+        model_id = ""
+        try:
+            for m in reg.list_supported_models():
+                if cap in (m.get("capability_types") or []) \
+                        and m.get("exists"):
+                    model_id = str(m.get("id") or "")
+                    break
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("dub: 列模型失败: %s", exc)
+        if not model_id:
+            LOG.info("dub: 本机没装 TTS 模型 ⇒ 不起第 2 份")
+            return
+
+        # ③ 找**卡号**——第 2 份必须跟第 1 份**同卡**（同卡才够显存：
+        #    2 × 1900 MB ≤ 5120 MB；npu0 塞不下三个：1600+2200+1900=5700）。
+        card = handles[0].npu_index if handles else None
+        if card is None:
+            # ⚠️ 本机第 1 份**还没起来**（正在加载）⇒ 等它起来再决定卡号
+            #    （最多 120 s；超时就放弃 ⇒ 不影响导出）。
+            deadline = time.time() + 120.0
+            while time.time() < deadline:
+                time.sleep(2.0)
+                hs = _local_handles()
+                if hs:
+                    card = hs[0].npu_index
+                    break
+            if card is None:
+                LOG.info("dub: 本机 TTS 迟迟没起来 ⇒ 不起第 2 份")
+                return
+
+        # ④ 起第 2 份（``replica=1`` ⇒ 绝不复用第 1 份 ⇒ 独立 worker）。
+        with reg.model_op_lock(model_id):
+            inst = reg.ensure_worker_for_model(
+                model_id, allow_adopt=False, npu_index=card,
+                eager_load=False, replica=1)
+            reg.bind_instance(inst, card)
+        LOG.info("dub: 第 2 份 TTS 已在 npu%s 上拉起（并行合成）", card)
 
     def _wait_local_tts(self, job: DubJob, set_phase: bool = True) -> bool:
         """等**本板**的 TTS 实例就绪（合成之前**必须**等）。

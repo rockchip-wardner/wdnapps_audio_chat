@@ -685,7 +685,8 @@ class TtsSession:
     OWNER_DIGITAL_HUMAN = "digital-human"
     OWNER_QUEUE         = "queue"
 
-    def __init__(self, model_dir: Optional[Path] = None) -> None:
+    def __init__(self, model_dir: Optional[Path] = None,
+                 session: Any = None) -> None:
         # ``_lock`` is ``RLock`` because ``stop()`` returns ``snapshot()``
         # from inside its critical section; a plain ``Lock`` would
         # deadlock with the no-op ``stop()`` path on idle shutdown.
@@ -700,6 +701,18 @@ class TtsSession:
         # ⇒ `stop(owner=X)` 只在 `self._owner == X` 时才真的停
         #    （见上面那段「为什么要有它」）。
         self._owner: str = ""
+        # ⚠️⚠️ **绑定的底层会话**（2026-12-01 加，O1）——
+        # `None` = 「每次推理时按能力现查」（旧行为，语音生成卡走这条）；
+        # 非 None = **死死绑住某一个 worker 的 LLMRPCSession**。
+        #
+        # ⇒ **为什么要它**：同一个模型可以在**同一张卡**上跑多份
+        # （`max_replicas_per_card`），每份一个独立 worker ⇒ **真能并行**。
+        # 而一个 `TtsSession` 对象**只能跑一个推理**（`start()` 忙时抛
+        # 「正在运行或正在清理」）⇒ 要并发就得有**两个 `TtsSession` 对象**，
+        # 各绑一份 ⇒ 互不干扰（各自的 `_lock` / `_state` / `_worker`）。
+        self._bound_session = session
+        # ⚠️ **它是谁**（"npu=1 replica=1 pid=1234"）—— 日志/快照里用。
+        self._bound_label = ""
 
         # Active SDK session is owned by ComputeRegistry (算力配置) — see
         # ``app/services/compute_registry.py``. TtsSession no longer
@@ -1372,8 +1385,8 @@ class TtsSession:
         # the in-flight inference cleanly. The session is owned by
         # ComputeRegistry (算力配置), so we look it up by capability.
         try:
-            from app.core.compute.registry import get_registry
-            sess = get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+            # ⚠️ **绑定了就停绑定的那份**（同卡多份时不该停到别人头上）。
+            sess = self._resolve_session()
         except RuntimeError:
             sess = None
         if sess is not None:
@@ -1397,6 +1410,18 @@ class TtsSession:
         self._worker = None
         # LLMSession 由 ComputeRegistry 持有并负责释放 —— 这里只停本服务的 worker。
 
+    def _resolve_session(self) -> Any:
+        """这一轮该用哪个底层 ``LLMRPCSession``。
+
+        ⚠️ **绑定了就用绑定的**（``self._bound_session``）⇒ 「同卡多份」
+        时每个消费者**各占一份** ⇒ 真能并行。
+        ⚠️ **没绑定就按能力现查**（旧行为）⇒ 语音生成卡、同传队列走这条。
+        """
+        if self._bound_session is not None:
+            return self._bound_session
+        from app.core.compute.registry import get_registry
+        return get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+
     def _infer_one(self, req: TTSRequest):
         """Single synchronous TTS inference: ``synthesize, return WAV bytes``.
 
@@ -1417,8 +1442,7 @@ class TtsSession:
         找不到 swcap_text_to_speech capability → RuntimeError("功能未启用: swcap_text_to_speech")。
         """
         try:
-            from app.core.compute.registry import get_registry
-            sess = get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+            sess = self._resolve_session()
         except RuntimeError as e:
             # 「功能未启用」有两种完全不同的成因，用户看到的文案必须区分：
             #   a) 本机有该能力的实例但**还在加载** → 等一等就好；
@@ -1845,3 +1869,45 @@ def get_session() -> TtsSession:
         if _session is None:
             _session = TtsSession()
         return _session
+
+
+def get_session_pool() -> List[TtsSession]:
+    """本机**每个** TTS 实例一个 ``TtsSession``（2026-12-01 加，O1）。
+
+    ⚠️⚠️ **为什么需要它**（O1：同卡第 2 份 TTS）——
+    同一个模型可以在**同一张卡**上跑多份（``max_replicas_per_card``），
+    每份 = 一个独立 worker 进程 = **独立的 NPU 上下文** ⇒ 真能并行。
+
+    而**一个** ``TtsSession`` 对象**只能跑一个推理**（``start()`` 忙时抛
+    「TTS 正在运行或正在清理」）⇒ 要并发就得有**多个对象**，各绑一份。
+
+    ⇒ 这里按 registry 的 ``list_sessions`` 给**每个本机实例**造一个
+    **绑定**的对象 ⇒ 调用方拿第 i 个去驱动第 i 个 worker ⇒ **并行**。
+
+    ⚠️ **只给本机实例**（``include_remote=False``）—— 跨机的 PCM 要过网络
+    拉回来（同传那边早就有「语音必须本机出」的规定）。
+
+    ⚠️ **顺序稳定**（``list_sessions`` 按「本机优先 → 卡号升序 → 副本号
+    升序」排）⇒ 第 i 个元素**始终**是同一份 worker ⇒ 调用方可以放心地
+    「按索引分配」。
+
+    Returns: 长度 = 本机 TTS 实例数（0 = 没起 ⇒ 退回单例；1 = 只有一份
+    ⇒ 单份也能用）。
+    """
+    try:
+        from app.core.compute.registry import get_registry
+        handles = get_registry().list_sessions(
+            SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
+    except Exception as exc:  # noqa: BLE001 —— 没有就退回单例
+        LOG.debug("tts: 取本机 TTS 实例失败: %s", exc)
+        return [get_session()]
+    if not handles:
+        return [get_session()]
+    out: List[TtsSession] = []
+    for h in handles:
+        sess = TtsSession(session=h.session)
+        # ⚠️ 记下它是谁 ⇒ 快照/日志里能看出「这份跑在哪」。
+        sess._bound_label = "npu=%s replica=%s pid=%s" % (
+            h.npu_index, h.replica, h.pid)
+        out.append(sess)
+    return out
