@@ -52,13 +52,17 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.core.audio.capture import (CAPTURE_N_CHANNELS, CAPTURE_SAMPLE_RATE,
                                     CAPTURE_SAMPLE_WIDTH, PcmFeedBuffer)
 from app.core.audio.endpoint import (AdaptivePauseDetector, EndpointConfig,
                                     EndpointDetector, rms_dbfs, to_mono_s16)
 from app.core.config import asr_live_enabled
+
+#: ⚠️ **停顿检测**（2026-12-01）—— 切句时用来判断「这个标点处说话人是不是
+#: 真的停顿过」⇒ 切点更自然。**纯 numpy，零新依赖**（见 ``pauses.py``）。
+from wdnapps_audio_chat.cards.qwen3_asr.pauses import has_pause_at
 
 _LOG = logging.getLogger("qwen3_asr")
 
@@ -1115,7 +1119,105 @@ def _split_sub_lines(text: str, time_at) -> List[Dict[str, Any]]:
     return _fold_sub_lines(timed)
 
 
-def _split_sub_sentences(text: str, time_at) -> List[Dict[str, Any]]:
+def _soft_split_words(sent: List[Any], max_chars: int,
+                      pause_spans: Optional[Sequence[Tuple[float, float]]] = None
+                      ) -> List[List[Any]]:
+    """把一个**超长的句**按**子句标点**再切成几段（2026-12-01）。
+
+    ⚠️ **为什么需要第二刀**（用户实测：「配音导出结果中，句子比较长」）——
+    只按**句末**标点切 ⇒ 一句里全是逗号的长句会**原封不动**地成为一个单元
+    （真机《圆桌派》中间 3 分钟实测：最长的��句 **120 字 / 325 英文词**）⇒
+    翻译模型要一次翻一个巨单元、TTS 要一次念 325 个词。
+
+    ⚠️ **切点规则**（与前端的画面字幕同口径）：
+
+    1. **子句标点**（:data:`_SUB_SOFT_END_RE`：，、；：,;:）—— 语义完整；
+    2. 切点**优先选「说话人真的停顿过」的位置**（``pause_spans``）——
+       实测只有 30% 的标点落在真实停顿上 ⇒ 这一条能把切点从「标点合成的」
+       换成「真的换气了」的；
+    3. 没有停顿可依 ⇒ 取**离目标长度最近**的子句标点；
+    4. **每段至少 :data:`_TR_MIN_CLAUSE_CHARS` 个字** ⇒ 不切出碎片；
+    5. **找不到子句标点就不切** ⇒ **绝不切词、绝不切出断头句**。
+
+    ⚠️ **按字（不是按词）量长度** —— 中文一个字就是一个「词」
+    （:func:`_split_sub_words`）⇒ 汉字数就是长度。
+
+    ``sent`` —— ``[(word, start, end), …]``（:func:`_timed_sub_words` 的产物）。
+    """
+    if max_chars <= 0 or not sent:
+        return [sent]
+    # 累计字数（词里带尾随空白 ⇒ 量的是「显示出来的长度」）
+    cum: List[int] = []
+    acc = 0
+    for w, _s, _e in sent:
+        acc += len(w["text"] or "")
+        cum.append(acc)
+    total = acc
+    if total <= max_chars:
+        return [sent]
+
+    # 候选切点：词尾是**子句标点**、且离段首够远
+    cands: List[int] = []
+    for i, (w, _s, _e) in enumerate(sent):
+        text = (w["text"] or "").strip()
+        if not text or not _SUB_SOFT_END_RE.search(text):
+            continue
+        if cum[i] < _TR_MIN_CLAUSE_CHARS:
+            continue
+        cands.append(i)
+    if not cands:
+        return [sent]
+
+    out: List[List[Any]] = []
+    start = 0
+    base = 0
+    prev_base = 0
+    while (total - base) > max_chars:
+        target = base + max_chars
+        pool = [i for i in cands
+                if i >= start and cum[i] >= base + _TR_MIN_CLAUSE_CHARS]
+        if not pool:
+            break
+        # ① **优先「有真实停顿」的切点**（且别离目标太远）
+        near = [i for i in pool if cum[i] <= int(target * 1.4)]
+        best = None
+        if near:
+            with_pause = [i for i in near
+                          if has_pause_at(sent[i][2], pause_spans)]
+            pick = with_pause or near
+            best = min(pick, key=lambda i: (abs(cum[i] - target), -cum[i]))
+        else:
+            best = min(pool, key=lambda i: (abs(cum[i] - target), -cum[i]))
+        if best is None or best < start:
+            break
+        out.append(sent[start:best + 1])
+        prev_base = base
+        start = best + 1
+        base = cum[best]
+    out.append(sent[start:])
+
+    # ⚠️⚠️ **太短的尾巴并回前一段**（2026-12-01）——
+    #
+    # 实测（真机《圆桌派》3 分钟）：切完会有 1~2 段**尾巴短到 6~7 字**
+    # （「精简的能力。」「那是不靠谱的。」）⇒ 单独送去翻译时上下文太少
+    # ⇒ 译文容易「猜」。
+    #
+    # ⇒ 尾巴短于 :data:`_TR_MIN_CLAUSE_CHARS`、且并回去还不超过
+    # ``max_chars * 1.4`` ⇒ **并回前一段**（宁可这一段略超，也不切出碎片）。
+    if len(out) >= 2:
+        tail_len = total - base
+        last_len = base - prev_base
+        if (tail_len < _TR_MIN_CLAUSE_CHARS
+                and (last_len + tail_len) <= int(max_chars * 1.4)):
+            out[-2] = out[-2] + out[-1]
+            out.pop()
+    return [seg for seg in out if seg]
+
+
+def _split_sub_sentences(text: str, time_at, *,
+                         max_chars: int = 0,
+                         pause_spans: Optional[Sequence[Tuple[float, float]]] = None
+                         ) -> List[Dict[str, Any]]:
     """把一段文本切成**句**（句 = 翻译 / 配音的语义单元）。
 
     ⚠️⚠️ **为什么要有「句」这一层**（2026-11-30 用户问「是否完整的句子比较
@@ -1144,6 +1246,16 @@ def _split_sub_sentences(text: str, time_at) -> List[Dict[str, Any]]:
 
     切句规则：**句末标点**（。！？… + 收尾引号）⇒ 一个句；没有标点的尾巴
     ⇒ 最后一个句（不丢）。
+
+    ⚠️ **``max_chars``**（2026-12-01）—— **超长的句再按子句标点切一次**
+    （见 :func:`_soft_split_words`）。动机：只按句末标点切 ⇒ 一句里全是
+    逗号的长句会**整句**送进翻译/TTS（实测《圆桌派》中间 3 分钟最长的
+    一句 **120 字 / 325 英文词**）⇒ 翻译模型容易「把原文微调一下吐回来」
+    ⇒ TTS 也没有换气。
+    ⇒ ``max_chars = 0`` ⇒ **不切**（现状；实时 / 同传路径一直走这条）。
+
+    ⚠️ **``pause_spans``** —— 停顿表（``[(起, 止), …]``，**音轨相对时间**）
+    ⇒ 切点**优先选说话人真的停顿过**的位置。
 
     返回 ``[{"text":…, "start":…, "end":…, "lines":[…]}, …]`` ——
     ``lines`` 是**句内**折出来的显示行（前端 ``_epochLines`` 同口径）。
@@ -1183,14 +1295,22 @@ def _split_sub_sentences(text: str, time_at) -> List[Dict[str, Any]]:
 
     out: List[Dict[str, Any]] = []
     for sent in sents:
-        stext = "".join(c[0]["text"] for c in sent)
-        out.append({
-            "text": stext,
-            "start": sent[0][1],
-            "end": sent[-1][2],
-            # ⚠️ **句内折行** ⇒ 行不跨句。
-            "lines": _fold_sub_lines(sent),
-        })
+        # ⚠️⚠️ **超长的句再按子句标点切一次**（2026-12-01）——
+        #
+        # 只按句末标点切 ⇒ 一句里全是逗号的长句会**整句**送进翻译/TTS
+        # （实测最长的 120 字 / 325 英文词）⇒ 翻译容易复读、TTS 没有换气。
+        # ⇒ ``max_chars > 0`` 时按 :func:`_soft_split_words` 补切。
+        pieces = (_soft_split_words(sent, max_chars, pause_spans)
+                  if max_chars else [sent])
+        for piece in pieces:
+            stext = "".join(c[0]["text"] for c in piece)
+            out.append({
+                "text": stext,
+                "start": piece[0][1],
+                "end": piece[-1][2],
+                # ⚠️ **句内折行** ⇒ 行不跨句。
+                "lines": _fold_sub_lines(piece),
+            })
     return out
 
 
@@ -2462,7 +2582,15 @@ class _AsrManager:
         if not text.strip():
             return 0
         try:
-            sents = _split_sub_sentences(text, self._tr_time_at)
+            ctx = self._tr_ctx or {}
+            sents = _split_sub_sentences(
+                text, self._tr_time_at,
+                # ⚠️ **超长句按子句标点补切**（2026-12-01）—— 配音导出要
+                # 「一句一句」都念得自然 ⇒ 太长的句（实测 120 字）会被切开。
+                max_chars=int(ctx.get("sentence_max_chars") or 0),
+                # ⚠️ **停顿表** ⇒ 切点优先落在「说话人真的停顿过」的位置。
+                pause_spans=ctx.get("pause_spans"),
+            )
         except Exception as exc:  # noqa: BLE001 — 切句是 best-effort
             _LOG.warning("切句失败（best-effort）: %s", exc)
             return 0
@@ -2616,6 +2744,8 @@ class _AsrManager:
         loop: Optional[asyncio.AbstractEventLoop] = None,
         tr_mode: str = "sentence",
         target_lang: str = "",
+        sentence_max_chars: int = 0,
+        pause_spans: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> int:
         """发起一次**流式**识别（文件 / 视频）。返回 request_id。
 
@@ -2784,6 +2914,18 @@ class _AsrManager:
                     # ⇒ 画面上的**行**仍然由前端自己折（句内折行）⇒ 两边
                     # 的行一致、句也一致。
                     "backend_sentences": tr_mode == "backend_sentence",
+                    # ⚠️⚠️ **超长句的补切参数**（2026-12-01）——
+                    #
+                    # 配音导出实测：一句里全是逗号的长句会**整句**送进翻译 /
+                    # TTS（最长的 120 字 / 325 英文词）⇒ 翻译易复读、TTS 没换气。
+                    # ⇒ ``sentence_max_chars`` > 0 ⇒ 后端在**句末标点**之外，
+                    # 再按**子句标点**把超长的句切一刀（每段 ≥ 12 字）。
+                    #
+                    # ⚠️ ``pause_spans`` 是**音轨相对时间**的停顿表 ⇒ 切点
+                    # 优先落在「说话人真的停顿过」的位置（实测只有 30% 的
+                    # 标点落在真实停顿上 ⇒ 这一条能把切点换得更自然）。
+                    "sentence_max_chars": int(sentence_max_chars or 0),
+                    "pause_spans": list(pause_spans) if pause_spans else None,
                 }
             # 新的一段 ⇒ 时间表归零（段内坐标）
             self._tr_time_reset()

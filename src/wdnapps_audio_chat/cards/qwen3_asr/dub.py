@@ -177,6 +177,26 @@ class DubQuotaError(Exception):
 #:    里说清楚。
 _DUB_WAIT_LOCAL_TTS_SEC = 180.0
 
+#: **超长的句要切到多长**（字符）—— 2026-12-01 用户拍板（方案 A+C，cap=30）。
+#:
+#: ⚠️ **为什么是 30**（真机《圆桌派》中间 3 分钟实测，31 句）：
+#:
+#: ==============  =====  ======  =====  =======
+#: 切法            段数   中位字   最长   >40 字
+#: ==============  =====  ======  =====  =======
+#: 现状（只切句末）   31     18    **120**    8
+#: cap=20           62     15     32      0
+#: **cap=30**      **53**  **18**  **37**  **0**
+#: cap=40           43     20     39      0
+#: ==============  =====  ======  =====  =======
+#:
+#: ⇒ 30 字是甜点：>40 字的句归零、段数只 +22。
+#:
+#: ⚠️ **代价可控**：实测 TTS 的**每句固定开销 ≈ 0**（回归截距 −0.05 s、
+#: R²=0.981）⇒ 切细**几乎不增加音频长度** ⇒ 全局变速比几乎不变
+#: ⇒ 「与原生等长」不受影响。
+_DUB_SOFT_SPLIT_CHARS = 30
+
 #: 文件名里不安全的字符（换掉，别让用户拿到一个建不出来的路径）。
 _UNSAFE_NAME = re.compile(r"[^\w一-鿿.\-]+")
 
@@ -1433,6 +1453,31 @@ class DubEngine:
         collected: Dict[int, DubSentence] = {}
         stream_id = ""
 
+        # ⚠️⚠️ **停顿表**（2026-12-01）——
+        #
+        # 切句时用来判断「这个标点处说话人是不是**真的停顿过**」⇒ 切点更
+        # 自然。实测：句内 86 个标点里只有 **30%** 落在真实停顿上 ⇒ 光按
+        # 标点切出来的切点大多不是呼吸点。
+        #
+        # ⚠️ **只对视频做** —— 视频的 ``source`` 就是**抽出来的音轨 WAV**
+        # （16 bit 单声道 ⇒ 直接读）⇒ 停顿表与 ASR 的时间轴**同源**
+        # （音轨相对时间）；纯音频的 source 是媒体文件（不是 WAV）⇒ 跳过。
+        #
+        # ⚠️ **流式读**（``pauses.detect_pauses_from_wav``）⇒ 98 分钟的音轨
+        # 不会把板子 OOM 掉。
+        pause_spans: Optional[List[Tuple[float, float]]] = None
+        if job.kind == "video":
+            try:
+                from wdnapps_audio_chat.cards.qwen3_asr.pauses import (
+                    detect_pauses_from_wav,
+                )
+                pause_spans = detect_pauses_from_wav(Path(source))
+                LOG.info("dub: 音轨里找到 %d 段停顿（用于切句选点）",
+                         len(pause_spans))
+            except Exception as exc:  # noqa: BLE001 — best-effort
+                LOG.warning("停顿检测失败（切句退回纯标点）: %s", exc)
+                pause_spans = None
+
         def _on_result(payload: Dict[str, Any]) -> None:
             sid = str(payload.get("stream_id") or "")
             if stream_id and sid and sid != stream_id:
@@ -1486,6 +1531,29 @@ class DubEngine:
                 #   碎片 ⇒ 那几行译文是猜的）；
                 # * 画面上的**行**由前端自己折（句内折行）⇒ 分行不变。
                 tr_mode="backend_sentence",
+                # ⚠️⚠️ **超长的句再按子句标点切一刀**（2026-12-01 用户要求
+                # 「优化切句策略，句子比较长」）——
+                #
+                # 实测（真机《圆桌派》中间 3 分钟，31 句）：只按**句末**标点切
+                # ⇒ 一句里全是逗号的长句会**整句**送进翻译/TTS ⇒ 最长的那句
+                # **120 字 / 325 英文词** ⇒ 翻译模型容易「把原文微调一下吐
+                # 回来」（质量闸拦下 ⇒ 该句没译文）、TTS 一次念 325 个词
+                # 没有换气（听着像念稿）。
+                #
+                # ⇒ ``sentence_max_chars=30`` ⇒ 后端在句末标点之外，**再按
+                # **子句标点**（，、；：）把超长的句切一刀** ⇒ 实测 31 段
+                # 变 53 段、最长句降到 **37 字**、>40 字的句 **8 → 0**。
+                #
+                # ⚠️ **只对「视频配音导出」生效** —— 纯音频导出是「连续念完」
+                # 的语义、没有落位 ⇒ 切不切收益不大（用户 2026-12-01 拍板）。
+                sentence_max_chars=(_DUB_SOFT_SPLIT_CHARS
+                                    if job.kind == "video" else 0),
+                # ⚠️ **停顿表** ⇒ 切点**优先落在说话人真的停顿过**的位置。
+                #
+                # 实测：句内 86 个标点里只有 **30%** 落在真实停顿上 ⇒
+                # 光按标点切出来的切点大多不是呼吸点 ⇒ 加上这张表能把切点
+                # 换成「真的换气了」的。
+                pause_spans=pause_spans,
                 # ⚠️ **这一批翻成导出选的语言** —— 翻译服务的目标语言是
                 # 全局的（页面改下拉会带偏）⇒ 这里显式钉死。
                 target_lang=job.target_lang,
