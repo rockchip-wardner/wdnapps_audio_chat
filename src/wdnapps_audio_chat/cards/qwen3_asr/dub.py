@@ -174,14 +174,20 @@ class DubQuotaError(Exception):
 
 #: **等本机的 TTS 实例就绪**最多等多久（秒）。
 #: ⚠️ TTS 加载实测 ~22 s ⇒ 180 s 足够从零起一个。
-#: ⇒ 超时了**不放弃**（继续合成，只是可能借对端的算力）⇒ 在 ``warnings``
-#:    里说清楚。
+#: ⇒ 超时了**不放弃**（继续往下走）⇒ 在 ``warnings`` 里说清楚。
+#: ⚠️⚠️ **绝不借对端的算力**（2026-12-01 用户定案）⇒ ``TtsSession`` 现在
+#: 用 ``include_remote=False`` 解析 ⇒ 本机没有就是**没有**
+#: ⇒ 超时之后合成会报「功能未启用」，**不会**悄悄把活甩给对端板子。
 _DUB_WAIT_LOCAL_TTS_SEC = 180.0
 
 #: ⚠️ **合成消费者线程的上限**（2026-12-01，O1）—— 安全阀。
 #:
-#: ⇒ 实测同卡 2 份 ≈ 1.21×；再往上（第 3 份）收益很小且**抢内存带宽**
+#: ⇒ 同卡 2 份的加速比**估** ~1.21×（不是 2 卡并行的 1.85× —— 同卡要抢
+#:   带宽与内存带宽）；再往上（第 3 份）收益很小
 #:   ⇒ 2~3 份足够 ⇒ 上限给 4（够用，且不会因为池子异常膨胀而失控）。
+#: ⚠️ **本板实测：第 2 份根本起不来**（RK182X 的 DDR 碎片 ⇒
+#:   ``MODEL_SETUP fail``）⇒ 真机始终跑的是**单份串行**
+#:   ⇒ 这个上限只是个安全阀。
 _DUB_MAX_TTS_CONSUMERS = 4
 
 #: **超长的句要切到多长**（字符）—— 2026-12-01 用户拍板（方案 A+C，cap=30）。
@@ -203,6 +209,19 @@ _DUB_MAX_TTS_CONSUMERS = 4
 #: R²=0.981）⇒ 切细**几乎不增加音频长度** ⇒ 全局变速比几乎不变
 #: ⇒ 「与原生等长」不受影响。
 _DUB_SOFT_SPLIT_CHARS = 30
+
+#: ⚠️ **多短的句子算「小句」**（2026-12-01，O3）—— 短于这个字数的句子
+#: 会被**并进下一句**。
+#:
+#: ⚠️ **为什么是 10**（实测 3 分钟片子，47 句）——
+#: * 真机实测**每句固定开销 0.44~0.50 s**（墙钟 − 音频时长）⇒ 句数就是钱；
+#: * 短句（<10 字）合成出来只有 1~2 s ⇒ **光开销就占一半** ⇒ 最该并；
+#: * 再往上并（>10 字）⇒ 落位/变速的粒度变粗 ⇒ 字幕漂移变大
+#:   ⇒ 用户抱怨过的「字幕对不上」会回来。
+#:
+#: ⇒ **只并碎片** ⇒ 实测 **47 句 → 42 句** ⇒ 端到端
+#: **225.15 s → 213.27 s（−11.9 s / −5.3%）**，原文一个字没丢。
+_DUB_MERGE_SHORT_CHARS = 10
 
 #: 文件名里不安全的字符（换掉，别让用户拿到一个建不出来的路径）。
 _UNSAFE_NAME = re.compile(r"[^\w一-鿿.\-]+")
@@ -960,8 +979,11 @@ class _DubTtsStage:
     同一个模型可以在**同一张卡**上跑多份（``max_replicas_per_card``），
     每份 = 一个独立 worker = **独立的 NPU 上下文** ⇒ 真能并行。
     ⇒ 这里按**会话池长度**开**多个消费线程**，每个线程**绑一份** worker。
-    ⇒ 实测同卡 2 份 ≈ **1.21×**（不是 2 卡并行的 1.85× —— 同卡要抢
+    ⇒ 同卡 2 份的加速比**估** ~**1.21×**（不是 2 卡并行的 1.85× —— 同卡要抢
     带宽与内存带宽）。
+    ⚠️⚠️ **本板实测：第 2 份起不来**（RK182X DDR 碎片 ⇒
+    ``MODEL_SETUP fail``）⇒ 导出侧**失败即熔断**（试一次就不再试）
+    ⇒ 这里真机跑的始终是**单份串行**。
     """
 
     def __init__(self, engine: "DubEngine", job: "DubJob",
@@ -1409,6 +1431,14 @@ class DubEngine:
         self._thread: Optional[threading.Thread] = None
         self._cancel = threading.Event()
         self._seq = 0
+        #: ⚠️⚠️ **第 2 份 TTS 的状态**（2026-12-01，O1）——
+        #: ``unknown``（还没试）/ ``trying`` / ``ok``（能并行）/ ``failed``
+        #: （**这块板子装不下两份 TTS** ⇒ 本进程内**不再试**）。
+        #:
+        #: ⚠️ **为什么要记**——真机实测：RK182X 协卡上第 2 份 Qwen3-TTS
+        #: 在 ``rknn3_model_init`` 阶段 ``MODEL_SETUP fail`` ⇒ 每次导出都
+        #: 白试 = 白烧 ~30 s + 设备上多占 815 MB 残留 ⇒ **试一次就够**。
+        self._replica2_state = "unknown"
         #: **产物清单**（落盘 ⇒ 重启不消失）。
         self._store = DubArtifactStore()
 
@@ -1775,7 +1805,17 @@ class DubEngine:
         （``LLMRPCSession`` 的 RPC 执行器是 ``ThreadPoolExecutor
         (max_workers=1)``）⇒ **同一个模型跑多份**（每份一个独立 worker
         = 独立的 NPU 上下文）才能**真并行**。
-        ⇒ 实测同卡 2 份 ≈ **1.21×**（3 分钟片子 ⇒ TTS 段 191 s → ~158 s）。
+        ⇒ 同卡 2 份的加速比**估** ~**1.21×**（3 分钟片子 ⇒ TTS 段 191 s
+        → ~158 s）—— ⚠️ **本板达不到**（见下）。
+
+        ⚠️⚠️ **失败即熔断**（2026-12-01 真机实测）——
+        RK182X 协卡（5120 MB）上**装不下两份 Qwen3-TTS**：
+        实测一份实占 **1942 MB**（`rknn-smi info -t memory`）⇒ 两份
+        3884 MB **总量够**，但第 2 份在 ``rknn3_model_init`` 阶段
+        **拿不到 862 MB 的连续块** ⇒ ``MODEL_SETUP fail`` ⇒
+        ``AssertionError: init talker runtime failed``。
+        ⇒ 每次导出都白试一次 = **白烧 ~30 s + 设备上多占 815 MB 残留**
+        ⇒ ⇒ **试过一次失败就记住，本进程内不再试**。
 
         ⚠️⚠️ **为什么在后台拉、而不是在合成前等**——模型加载要 ~30 s ⇒
         挡在前面就是**纯浪费**。
@@ -1790,11 +1830,20 @@ class DubEngine:
 
         ⚠️ **失败不影响导出**——第 2 份起不来就退化成单份串行（旧行为）。
         """
+        with self._lock:
+            if self._replica2_state != "unknown":
+                return
+            # ⚠️ **先占位「trying」** —— 不然两次导出挨得近时会**各起一个
+            #    线程**、各拉一份第 2 份（⇒ 两个 worker 抢同一块卡 ⇒ 更糟）。
+            self._replica2_state = "trying"
+
         def _run() -> None:
             try:
                 self._spawn_tts_replica2()
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("dub: 第 2 份 TTS 启动失败（不影响导出）: %s", exc)
+                with self._lock:
+                    self._replica2_state = "failed"
 
         threading.Thread(target=_run, name="dub-tts-replica2",
                          daemon=True).start()
@@ -1816,6 +1865,8 @@ class DubEngine:
         # ① 已经有 ≥2 份 ⇒ 什么都不用做。
         handles = _local_handles()
         if len(handles) >= 2:
+            with self._lock:
+                self._replica2_state = "ok"
             return
 
         # ② 找 TTS 的 model_id。
@@ -1830,10 +1881,12 @@ class DubEngine:
             LOG.debug("dub: 列模型失败: %s", exc)
         if not model_id:
             LOG.info("dub: 本机没装 TTS 模型 ⇒ 不起第 2 份")
+            with self._lock:
+                self._replica2_state = "failed"
             return
 
         # ③ 找**卡号**——第 2 份必须跟第 1 份**同卡**（同卡才够显存：
-        #    2 × 1900 MB ≤ 5120 MB；npu0 塞不下三个：1600+2200+1900=5700）。
+        #    2 × 1942 MB ≤ 5120 MB；npu0 塞不下三个）。
         card = handles[0].npu_index if handles else None
         if card is None:
             # ⚠️ 本机第 1 份**还没起来**（正在加载）⇒ 等它起来再决定卡号
@@ -1847,6 +1900,8 @@ class DubEngine:
                     break
             if card is None:
                 LOG.info("dub: 本机 TTS 迟迟没起来 ⇒ 不起第 2 份")
+                with self._lock:
+                    self._replica2_state = "failed"
                 return
 
         # ④ 起第 2 份（``replica=1`` ⇒ 绝不复用第 1 份 ⇒ 独立 worker）。
@@ -1856,6 +1911,31 @@ class DubEngine:
                 eager_load=False, replica=1)
             reg.bind_instance(inst, card)
         LOG.info("dub: 第 2 份 TTS 已在 npu%s 上拉起（并行合成）", card)
+
+        # ⑤ ⚠️ **等它真的起来**（``bind_instance`` 是 fire-and-forget）——
+        #    失败了就**熔断**（本进程内不再试）+ **把失败的实例停掉**
+        #    （别在算力页留一条红色的报错行）。
+        deadline = time.time() + 60.0
+        while time.time() < deadline:
+            time.sleep(2.0)
+            status = getattr(inst, "status", "")
+            if status == "running":
+                with self._lock:
+                    self._replica2_state = "ok"
+                LOG.info("dub: 第 2 份 TTS 就绪 ⇒ 合成会走双路")
+                return
+            if status == "error":
+                LOG.warning(
+                    "dub: 第 2 份 TTS 加载失败（%s）⇒ 本板装不下两份 TTS ⇒ "
+                    "合成退回单路（本进程内不再重试）",
+                    getattr(inst, "error", "") or "未知原因")
+                with self._lock:
+                    self._replica2_state = "failed"
+                try:
+                    reg.stop_instance_local(model_id, card, 1)
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    LOG.debug("dub: 停掉失败的第 2 份失败: %s", exc)
+                return
 
     def _wait_local_tts(self, job: DubJob, set_phase: bool = True) -> bool:
         """等**本板**的 TTS 实例就绪（合成之前**必须**等）。
@@ -1905,11 +1985,11 @@ class DubEngine:
                 return True
             if time.time() >= deadline:
                 LOG.warning("dub: 等本机的 TTS 超时（%.0f s）⇒ 继续"
-                            "（可能要借对端板子的算力）",
+                            "（语音必须本机出 ⇒ 借不了对端的算力）",
                             _DUB_WAIT_LOCAL_TTS_SEC)
                 job.warnings.append(
-                    "本机的语音模型等了 {:.0f} 秒还没就绪 ⇒ 这次导出可能"
-                    "借用了对端板子的算力（会慢一些）".format(
+                    "本机的语音模型等了 {:.0f} 秒还没就绪 ⇒ 这次导出"
+                    "只能等本机就绪（语音必须本机出，不借对端的算力）".format(
                         _DUB_WAIT_LOCAL_TTS_SEC))
                 return False
             if set_phase:
@@ -2351,6 +2431,19 @@ class DubEngine:
                 # 的语义、没有落位 ⇒ 切不切收益不大（用户 2026-12-01 拍板）。
                 sentence_max_chars=(_DUB_SOFT_SPLIT_CHARS
                                     if job.kind == "video" else 0),
+                # ⚠️⚠️ **合并小句**（2026-12-01，O3）——
+                #
+                # 真机实测（3 分钟片子）：**47 句 ⇒ 每句固定开销 0.44~0.50 s**
+                # （墙钟 − 音频时长 ⇒ 20~24 s 是「句数税」）
+                # ⇒ 每少一句就少付一次「重开推理 + 首窗」的钱。
+                #
+                # ⇒ 只并**短于 10 字**的句子 ⇒ 实测 **47 句 → 42 句**
+                # ⇒ 端到端 **225.15 s → 213.27 s（−5.3%）**，
+                # 而落位/变速的粒度基本不变（并的都是碎片）。
+                #
+                # ⚠️ **在切句层合并** ⇒ 翻译单元 / TTS 单元 / 字幕 cue
+                # **三边一致** ⇒ 字幕与声音不会对不上。
+                merge_short_chars=_DUB_MERGE_SHORT_CHARS,
                 # ⚠️ **停顿表** ⇒ 切点**优先落在说话人真的停顿过**的位置。
                 #
                 # 实测：句内 86 个标点里只有 **30%** 落在真实停顿上 ⇒

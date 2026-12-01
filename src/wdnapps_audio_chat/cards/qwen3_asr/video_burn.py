@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 LOG = logging.getLogger("qwen3_asr.video_burn")
 
@@ -232,12 +232,40 @@ class _SubtitlePainter:
         # 不是顶边 ⇒ 基线必须落在 ascent 上，否则字会掉到带子外面。
         # SDK 只给 ``line_h``（ascent+descent+leading）⇒ 用 0.82 估 ascent。
         self._ascent = max(1, int(round(self._line_h * 0.82)))
+        # ⚠️⚠️ **折行结果缓存**（2026-12-01，O5）——
+        #
+        # ⚠️ **为什么要它**—— ``paint()`` 是**每帧**调一次的，而
+        #    ``_wrap()`` 里**每个字符**都要做一次字体测量
+        #    （``self._text.measure(trial)``）⇒
+        #    3 分钟片子（25 fps） ⇒ 4500 帧 × 两条字幕 × ~18 字
+        #    ⇒ **16 万次**字体测量 ⇒ 实测烧字幕段多花 **~3.4 s**。
+        #
+        # ⇒ 而**同一句字幕在它显示的那几十帧里是同一个字符串** ⇒
+        #    折行结果**只算一次**就够了 ⇒ 缓存命中 ⇒ 测量次数从
+        #    16 万降到 **~100 次**（一条字幕一次）。
+        #
+        # ⚠️ **键要带 ``max_w``** —— 宽度变了折行结果就变
+        #    （本函数里只有一个宽度，但别把这个前提写死在缓存里）。
+        self._wrap_cache: Dict[Tuple[str, int], List[str]] = {}
 
     def _wrap(self, s: str, max_w: int) -> List[str]:
-        """按像素宽度折行（中文按字断，西文按词断）。"""
+        """按像素宽度折行（中文按字断，西文按词断）。
+
+        ⚠️ **带缓存**（O5）—— 同一条字幕每帧都会进来 ⇒ 折行只算一次。
+        """
         s = (s or "").strip()
         if not s:
             return []
+        key = (s, int(max_w))
+        hit = self._wrap_cache.get(key)
+        if hit is not None:
+            return hit
+        lines = self._wrap_uncached(s, max_w)
+        self._wrap_cache[key] = lines
+        return lines
+
+    def _wrap_uncached(self, s: str, max_w: int) -> List[str]:
+        """真正的折行（**每次字符宽度都要量一遍**）。"""
         if self._text.measure(s)[0] <= max_w:
             return [s]
         lines: List[str] = []

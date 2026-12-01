@@ -1271,6 +1271,7 @@ def _soft_split_words(sent: List[Any], max_chars: int,
 
 def _split_sub_sentences(text: str, time_at, *,
                          max_chars: int = 0,
+                         merge_short_chars: int = 0,
                          pause_spans: Optional[Sequence[Tuple[float, float]]] = None
                          ) -> List[Dict[str, Any]]:
     """把一段文本切成**句**（句 = 翻译 / 配音的语义单元）。
@@ -1366,6 +1367,70 @@ def _split_sub_sentences(text: str, time_at, *,
                 # ⚠️ **句内折行** ⇒ 行不跨句。
                 "lines": _fold_sub_lines(piece),
             })
+    # ⚠️⚠️ **合并小句**（2026-12-01，O3）——
+    #
+    # ⚠️ **为什么**——真机实测（3 分钟片子）：**47 句 ⇒ 每句固定开销
+    #    0.44~0.50 s**（墙钟 − 音频时长）⇒ **20~24 s 是「句数税」**。
+    # ⇒ 每少一句，就少付一次「重开推理 + 首窗」的钱。
+    #
+    # ⚠️ **为什么只并「小句」**——并得越多，落位/变速的粒度越粗 ⇒
+    #    字幕漂移越大 ⇒ 只并**短于阈值**的句子（默认 10 字）⇒
+    #    实测 **47 句 → 42 句** ⇒ 端到端 **225.15 s → 213.27 s（−5.3%）**，
+    #    而粒度基本不变（原文一个字没丢）。
+    #
+    # ⚠️ **为什么在「切句这一层」做**（而不是在配音导出那层）——
+    #    合并后的句子要**同时**是：翻译的单元、TTS 的单元、字幕的 cue。
+    #    三边不一致 ⇒ 字幕与声音对不上（这正是用户报过的问题）。
+    #
+    # ⚠️ **只对配音导出生效**（``merge_short_chars > 0`` 才走）⇒
+    #    实时 / 同传 / 页面那条路的切句**一个字都没变**。
+    if merge_short_chars > 0:
+        out = _merge_short_sentences(out, merge_short_chars, max_chars)
+    return out
+
+
+def _merge_short_sentences(sents: List[Dict[str, Any]],
+                            threshold: int,
+                            max_chars: int = 0) -> List[Dict[str, Any]]:
+    """把**短句**并进**下一句**（O3）。
+
+    ⚠️ **规则**：
+    * 短句 = 字数 < ``threshold``；
+    * 短句并进**下一句**（不是上一句）⇒ 开头那句太短时也能并掉；
+    * 合并后**不得超过硬上限**（与 :func:`_soft_split_words` **同一个口径**：
+      ``max_chars * 4 / 3``，cap=30 ⇒ **40 字**）⇒ 不会造出「超长句」；
+    * **不许链式合并**（短+短+短 不并成一句）⇒ 一次只吃两句。
+
+    ⚠️ **合并后 ``lines`` 是两边的行接起来** ⇒ 显示行**不被拆散**
+    ⇒ 画面上还是原来那些行，只是它们**同属一条 cue**了。
+
+    ⚠️ **时间跨度**：``start`` 取前一句的、``end`` 取后一句的 ⇒
+    这一条 cue 覆盖两句话的时长 ⇒ 与「一句一次 TTS」的声音**对齐**。
+    """
+    hard_cap = max(_TR_MIN_CLAUSE_CHARS,
+                   int(int(max_chars or 0) * _SOFT_SPLIT_HARD_NUM
+                       / _SOFT_SPLIT_HARD_DEN)) if max_chars else 0
+    out: List[Dict[str, Any]] = []
+    i = 0
+    n = len(sents)
+    while i < n:
+        cur = sents[i]
+        nxt = sents[i + 1] if (i + 1) < n else None
+        cur_len = len((cur.get("text") or "").strip())
+        if (nxt is not None and cur_len < int(threshold)
+                and hard_cap
+                and cur_len + len((nxt.get("text") or "").strip()) <= hard_cap):
+            merged = dict(cur)
+            merged["text"] = ((cur.get("text") or "")
+                              + (nxt.get("text") or ""))
+            merged["end"] = nxt.get("end")
+            merged["lines"] = list(cur.get("lines") or []) + \
+                list(nxt.get("lines") or [])
+            out.append(merged)
+            i += 2
+            continue
+        out.append(dict(cur))
+        i += 1
     return out
 
 
@@ -2643,6 +2708,10 @@ class _AsrManager:
                 # ⚠️ **超长句按子句标点补切**（2026-12-01）—— 配音导出要
                 # 「一句一句」都念得自然 ⇒ 太长的句（实测 120 字）会被切开。
                 max_chars=int(ctx.get("sentence_max_chars") or 0),
+                # ⚠️ **合并小句**（2026-12-01，O3）—— 配音导出专用：
+                #    「每句固定开销 0.44~0.50 s」⇒ 句数就是钱 ⇒ 把 <10 字的
+                #    小句并进下一句 ⇒ 实测 47 句 → 42 句（端到端 −5.3%）。
+                merge_short_chars=int(ctx.get("merge_short_chars") or 0),
                 # ⚠️ **停顿表** ⇒ 切点优先落在「说话人真的停顿过」的位置。
                 pause_spans=ctx.get("pause_spans"),
             )
@@ -2800,6 +2869,7 @@ class _AsrManager:
         tr_mode: str = "sentence",
         target_lang: str = "",
         sentence_max_chars: int = 0,
+        merge_short_chars: int = 0,
         pause_spans: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> int:
         """发起一次**流式**识别（文件 / 视频）。返回 request_id。
@@ -2980,6 +3050,20 @@ class _AsrManager:
                     # 优先落在「说话人真的停顿过」的位置（实测只有 30% 的
                     # 标点落在真实停顿上 ⇒ 这一条能把切点换得更自然）。
                     "sentence_max_chars": int(sentence_max_chars or 0),
+                    # ⚠️⚠️ **合并小句**（2026-12-01，O3）——
+                    #
+                    # 真机实测：47 句 ⇒ **每句固定开销 0.44~0.50 s**（墙钟 −
+                    # 音频时长）⇒ **20~24 s 是「句数税」**。
+                    # ⇒ ``merge_short_chars`` > 0 ⇒ 把**短于这个字数**的
+                    # 句子并进**下一句**（一次只吃两句 ⇒ 不链式）。
+                    #
+                    # ⚠️ **合并在「切句这一层」做** ⇒ 合并后的句子**同时**
+                    # 是翻译单元 / TTS 单元 / 字幕 cue ⇒ 三边一致 ⇒
+                    # 字幕与声音不会对不上。
+                    #
+                    # ⚠️ **默认 0 = 不合并** ⇒ 实时 / 同传 / 页面那条路
+                    # 的切句**一个字都没变**。
+                    "merge_short_chars": int(merge_short_chars or 0),
                     "pause_spans": list(pause_spans) if pause_spans else None,
                 }
             # 新的一段 ⇒ 时间表归零（段内坐标）

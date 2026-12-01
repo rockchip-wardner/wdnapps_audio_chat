@@ -117,6 +117,7 @@ class _FakeSelf:
 
     def __init__(self, owner: str) -> None:
         import threading
+        from wdnapps_audio_chat.cards.tts.service import TtsSession
         # ⇒ ``stop()`` 会读这几个**类常量**（``self.STATE_*``）⇒ 补上。
         self.STATE_LOADING = "loading"
         self.STATE_RUNNING = "running"
@@ -126,6 +127,13 @@ class _FakeSelf:
         self._error = ""
         self._owner = owner
         self._stop_event = threading.Event()
+        # ⚠️⚠️ **必须有 ``_resolve_session()``**（2026-12-01，O1）——
+        #    真的 ``stop()`` 现在把「拿底层会话」拆成了这一步 ⇒ 替身不给
+        #    就会 AttributeError。
+        # ⇒ **借用真的那个实现**（它会去查 registry ⇒ 「越权时压根没查
+        #    registry」那条断言**仍然有牙齿**）。
+        self._bound_session = None
+        self._resolve_session = lambda: TtsSession._resolve_session(self)
 
     def snapshot(self) -> dict:
         return {
@@ -142,12 +150,16 @@ class _FakeRegistry:
     ⚠️ ``get_session`` 故意抛 ``RuntimeError`` ⇒ 真 ``stop()`` 里的
     ``except RuntimeError: sess = None`` ⇒ **不会**真的去停板子上
     正在跑的 TTS ⇒ 回归对现场**零副作用**。
+
+    ⚠️ **接受 ``include_remote``**（2026-12-01）—— 真 ``get_session``
+    现在有 ``include_remote`` 参数（**只许本机**那条原则）⇒ 替身也得
+    收下这个 kwarg，否则会 TypeError。
     """
 
     def __init__(self) -> None:
         self.queried = 0
 
-    def get_session(self, cap):
+    def get_session(self, cap, *args, **kwargs):
         self.queried += 1
         raise RuntimeError("没有实例（回归故意这样）")
 

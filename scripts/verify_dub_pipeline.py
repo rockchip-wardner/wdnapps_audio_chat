@@ -421,45 +421,62 @@ def part_g() -> None:
         DubEngine, DubJob, _DubTtsStage,
     )
 
-    eng = _no_wait(DubEngine())
-    job = DubJob(id="p-g", kind="audio", source_path="/tmp/x.wav",
-                 source_name="x.wav", target_lang="en")
-
-    record = {"calls": []}
     real_synth = bridge.synthesize_pcm
     real_pool = bridge.tts_sessions
-    bridge.synthesize_pcm = _fake_tts_factory(record, delay=0.10)
-    # ⇒ 假装本机有 **2 份** TTS（npu1 上的第 1 份 + 第 2 份）。
-    bridge.tts_sessions = lambda: [_FakeSess(0), _FakeSess(1)]
-    try:
-        stage = _DubTtsStage(eng, job, "English")
-        stage.start()
-        n = 6
-        for i in range(n):
-            stage.submit(i, "Sentence %d" % i, float(i), float(i + 1))
-        stage.mark_producer_done(producer_sec=0.0)
-        t0 = time.time()
-        stage.close()
-        stage.join()
-        wall = time.time() - t0
-    finally:
-        bridge.synthesize_pcm = real_synth
-        bridge.tts_sessions = real_pool
 
-    used = sorted({c["session"] for c in record["calls"]})
-    check("6 句都合成过了", len(record["calls"]) == n,
-          "实际 %d 句" % len(record["calls"]))
+    def _run(pool_size: int):
+        """跑一遍「N 份会话」的合成 ⇒ 返回 (墙钟, 用到的会话集合, 记录)。"""
+        # ⚠️ **每句 0.2 s、8 句** ⇒ 串行要 1.6 s、双路约 1.0 s ⇒ 余量
+        #    ~0.6 s ⇒ 板子负载抖动（实测 ±0.1 s）**不会**让这条断言翻脸。
+        n_sent = 8
+        delay = 0.20
+        record = {"calls": []}
+        bridge.synthesize_pcm = _fake_tts_factory(record, delay=delay)
+        # ⇒ 假装本机有 ``pool_size`` 份 TTS（npu1 上的第 1 份 + 第 2 份…）。
+        bridge.tts_sessions = lambda: [_FakeSess(i) for i in range(pool_size)]
+        try:
+            eng = _no_wait(DubEngine())
+            job = DubJob(id="p-g", kind="audio", source_path="/tmp/x.wav",
+                         source_name="x.wav", target_lang="en")
+            stage = _DubTtsStage(eng, job, "English")
+            stage.start()
+            for i in range(n_sent):
+                stage.submit(i, "Sentence %d" % i, float(i), float(i + 1))
+            stage.mark_producer_done(producer_sec=0.0)
+            t0 = time.time()
+            stage.close()
+            stage.join()
+            wall = time.time() - t0
+        finally:
+            bridge.synthesize_pcm = real_synth
+            bridge.tts_sessions = real_pool
+        used = sorted({c["session"] for c in record["calls"]})
+        return wall, used, record, job, n_sent
+
+    # ① **一份**（= 旧行为，单路串行）
+    wall1, used1, rec1, job1, n_sent = _run(1)
+    # ② **两份**（= O1：两个消费者各占一份）
+    wall2, used2, rec2, job2, _ = _run(2)
+
+    check("%d 句都合成过了" % n_sent, len(rec2["calls"]) == n_sent,
+          "实际 %d 句" % len(rec2["calls"]))
     check("**两份会话都被用上了**（真并行，不是串行拿同一份）",
-          used == [0, 1], "用到的会话 = %r" % (used,))
+          used2 == [0, 1], "用到的会话 = %r" % (used2,))
+    check("只有 1 份时**只用那一份**（单路仍是串行的）",
+          used1 == [0], "用到的会话 = %r" % (used1,))
     check("耗时统计记了「几个消费者 / 池子多大」",
-          job.timings.get("tts_consumers") == 2
-          and job.timings.get("tts_pool_size") == 2,
-          "timings=%s" % {k: v for k, v in job.timings.items()
+          job2.timings.get("tts_consumers") == 2
+          and job2.timings.get("tts_pool_size") == 2,
+          "timings=%s" % {k: v for k, v in job2.timings.items()
                           if k.startswith("tts_")})
-    check("墙钟**快于串行**（6 句 × 0.1 s 串行要 0.6 s）",
-          wall < 0.5, "墙钟 %.3f s" % wall)
+    # ⚠️⚠️ **墙钟必须**与「同一次运行里的 1 份」比** —— 硬编码阈值在
+    #    **负载不定的板子**上会抖（实测 0.30 s ~ 0.50 s）⇒ 只判「比单路快」
+    #    ⇒ 既稳又真的在测并行。
+    check("**两份比一份快**（同一台机器、同一批活）",
+          wall2 < wall1 * 0.95,
+          "1 份 %.3f s vs 2 份 %.3f s" % (wall1, wall2))
     # ⇒ 逐句耗时里应能看到「这句是哪个消费者干的」。
-    per = job.timings.get("tts_per_sentence") or []
+    per = job2.timings.get("tts_per_sentence") or []
     check("逐句耗时记了「消费者编号」",
           bool(per) and all("consumer" in r for r in per),
           "%d 条记录" % len(per))

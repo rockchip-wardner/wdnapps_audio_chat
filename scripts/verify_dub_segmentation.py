@@ -398,6 +398,84 @@ def part_c() -> None:
         print("  ⚠️", w)
 
 
+def part_d() -> None:
+    section("D. 纯逻辑：合并小句（O3）—— 只并碎片，不动长句")
+    from wdnapps_audio_chat.cards.qwen3_asr import service as S
+
+    def _seg(text, start, end):
+        return {"text": text, "start": start, "end": end,
+                "lines": [{"text": text, "start": start, "end": end}]}
+
+    # ---- ① 阈值 0 ⇒ 完全不变（旧行为）----
+    segs = [_seg("好的。", 0.0, 1.0), _seg("我觉得这个挺好的。", 1.0, 4.0)]
+    out = S._merge_short_sentences(segs, 0, 30)
+    check("阈值 0 ⇒ 不合并（现状不变）", len(out) == 2,
+          f"得到 {len(out)} 段")
+
+    # ---- ② 短句并进下一句 ----
+    segs = [_seg("好的。", 0.0, 1.0), _seg("我觉得这个挺好的。", 1.0, 4.0)]
+    out = S._merge_short_sentences(segs, 10, 30)
+    check("短句（<10 字）并进下一句 ⇒ 2 段变 1 段", len(out) == 1,
+          f"得到 {len(out)} 段")
+    check("合并后的文本是**两段接起来**",
+          out and out[0]["text"] == "好的。我觉得这个挺好的。",
+          f"得到 {out[0]['text'] if out else None!r}")
+    check("合并后的时间跨度**盖住两段**",
+          out and out[0]["start"] == 0.0 and out[0]["end"] == 4.0,
+          f"得到 {(out[0]['start'], out[0]['end']) if out else None}")
+    check("合并后 **lines 是两边的行接起来**（行不被拆散）",
+          out and len(out[0]["lines"]) == 2,
+          f"得到 {len(out[0]['lines']) if out else 0} 行")
+
+    # ---- ③ 长句不动 ----
+    segs = [_seg("这是一句比较长的完整句子有二十个字左右。", 0.0, 4.0),
+            _seg("这也是另一句比较长的完整句子。", 4.0, 8.0)]
+    out = S._merge_short_sentences(segs, 10, 30)
+    check("两段都长 ⇒ **一句都不并**", len(out) == 2,
+          f"得到 {len(out)} 段")
+
+    # ---- ④ **不许链式合并**（短+短+短 不并成一句）----
+    #
+    # 四段：短 / 短 / 短 / 长 ⇒ 配对是「(短,短)」「(短,长)」⇒ **2 组**。
+    # ⇒ 若允许链式，四段会并成**一段**（那就太粗了 ⇒ 字幕漂移会变大）。
+    segs = [_seg("嗯。", 0.0, 0.5), _seg("对。", 0.5, 1.0),
+            _seg("好的。", 1.0, 1.5), _seg("这是一句足够长的完整句子。", 1.5, 5.0)]
+    out = S._merge_short_sentences(segs, 10, 30)
+    check("**不许链式合并**（一次只吃两句 ⇒ 4 段变 2 组，不是 1 段）",
+          len(out) == 2,
+          f"得到 {len(out)} 段：{[s['text'] for s in out]}")
+    check("每组都只由**两段**组成",
+          out and all(s["text"].count("。") == 2 for s in out),
+          f"得到 {[s['text'] for s in out]}")
+
+    # ---- ⑤ 合并后不得超过硬上限（cap 的 4/3 = 40 字）----
+    long_tail = "字" * 39
+    segs = [_seg("嗯。", 0.0, 0.5), _seg(long_tail, 0.5, 5.0)]
+    out = S._merge_short_sentences(segs, 10, 30)
+    check("合并后会超硬上限 ⇒ **不并**", len(out) == 2,
+          f"得到 {len(out)} 段")
+
+    # ---- ⑥ 短句在**最后** ⇒ 单独留着（没有下一句可并）----
+    segs = [_seg("这是一句足够长的完整句子。", 0.0, 4.0),
+            _seg("嗯。", 4.0, 4.5)]
+    out = S._merge_short_sentences(segs, 10, 30)
+    check("最后一句是短句 ⇒ 单独留着", len(out) == 2,
+          f"得到 {len(out)} 段")
+
+    # ---- ⑦ 整条链路：``_split_sub_sentences`` 真的会用上 ----
+    src = (REPO / "src" / "wdnapps_audio_chat" / "cards" / "qwen3_asr"
+           / "service.py").read_text(encoding="utf-8")
+    check("``_split_sub_sentences`` 收 merge_short_chars 参数",
+          "merge_short_chars: int = 0" in src)
+    check("切完句会**调用**合并（阈值 > 0 才走）",
+          "if merge_short_chars > 0:" in src
+          and "_merge_short_sentences(out, merge_short_chars, max_chars)" in src)
+    check("配音导出**打开了**这个开关（dub.py 传阈值）",
+          "merge_short_chars=_DUB_MERGE_SHORT_CHARS" in
+          (REPO / "src" / "wdnapps_audio_chat" / "cards" / "qwen3_asr"
+           / "dub.py").read_text(encoding="utf-8"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
@@ -408,6 +486,7 @@ def main() -> int:
     print("\033[1m配音导出切句策略 回归\033[0m")
     part_a()
     part_b()
+    part_d()
     if args.http:
         part_c()
     else:

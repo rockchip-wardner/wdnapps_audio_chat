@@ -772,7 +772,10 @@ def part_h() -> None:
     # ⇒ **判据**：在 **TTS 段的消费线程**（``_DubTtsStage._worker``）里，
     #    「等本机 TTS」必须排在第一个 ``synthesize_pcm(`` **之前**。
     #    （2026-12-01：等 TTS 挪进消费线程 ⇒ 判据跟着挪。）
-    _w0 = src.index("    def _worker(self)")
+    # ⚠️ **2026-12-01（O1）**：``_worker`` 的签名变成了
+    #    ``_worker(self, idx: int = 0)``（每个消费者绑一份 worker）⇒
+    #    按名字找会找不到 ⇒ 改成找**整个消费者类**这一段。
+    _w0 = src.index("class _DubTtsStage")
     _w1 = src.index("class DubEngine")
     _worker = src[_w0:_w1]
     wait_at = _worker.find("_wait_local_tts(")

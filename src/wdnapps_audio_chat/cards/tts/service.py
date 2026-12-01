@@ -1416,11 +1416,18 @@ class TtsSession:
         ⚠️ **绑定了就用绑定的**（``self._bound_session``）⇒ 「同卡多份」
         时每个消费者**各占一份** ⇒ 真能并行。
         ⚠️ **没绑定就按能力现查**（旧行为）⇒ 语音生成卡、同传队列走这条。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定的原则：**不用远端设备的服务**）
+        ⇒ ``include_remote=False`` ⇒ 本机没有 TTS 就抛「功能未启用」，
+        **绝不**悄悄把活甩给对端板子。
+        ⇒ 理由：PCM 要**过网络**拉回来 ⇒ 又慢又不稳；而且「借用远端设备
+        的服务」本身就不该发生（用户 2026-12-01 明确要求）。
         """
         if self._bound_session is not None:
             return self._bound_session
         from app.core.compute.registry import get_registry
-        return get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+        return get_registry().get_session(
+            SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
 
     def _infer_one(self, req: TTSRequest):
         """Single synchronous TTS inference: ``synthesize, return WAV bytes``.
