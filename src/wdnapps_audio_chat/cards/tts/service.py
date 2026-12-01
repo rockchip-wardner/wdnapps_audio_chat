@@ -891,7 +891,12 @@ class TtsSession:
 
     @staticmethod
     def _probe_capability_ready() -> bool:
-        """能力是否可用（含 LAN peer，与 ``start()`` 的 ``get_session`` 同口径）。
+        """能力是否可用（**只认本机**，与 ``start()`` 的 ``_resolve_session``
+        同一把开关）。
+
+        ⚠️⚠️ 2026-12-01 之前这里是 ``include_remote=True``（含 LAN peer）
+        ⇒ 对端有 TTS 时页面显示「就绪」，但真合成又会因为
+        「只许本机」而失败 ⇒ 口径必须一致。
 
         ``list_sessions`` 是纯查询；``get_session`` 每次会打一条 INFO，
         而 snapshot 由前端 5s 轮询 / WS 推进调用，不能污染日志。
@@ -899,7 +904,7 @@ class TtsSession:
         try:
             from app.core.compute.registry import get_registry
             return bool(get_registry().list_sessions(
-                "swcap_text_to_speech", include_remote=True))
+                "swcap_text_to_speech", include_remote=False))
         except Exception:  # noqa: BLE001
             return False
 

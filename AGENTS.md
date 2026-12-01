@@ -4198,25 +4198,26 @@ service**）。
 
 `scripts/verify_tts_session_owner.py` —— 「越权停止」与「只许本机」。
 
-### ④ ⚠️ **视觉定位已改成「只许本机」**（2026-12-01）
+### ④ ✅ **全仓「只许本机」已落地**（2026-12-01）
 
-「**视频目标定位**」卡（`wdnapps-video-analyzer` 仓）原来**在用远端实例**
-（`LocateAnything-3b adopted`）⇒ 与新原则**不一致**。
+⇒ 用户定案：**不动、不用远端设备的服务** ⇒ 凡是把**用户的数据**送进
+模型的地方，一律 `include_remote=False`。
 
-**查清结论**：是 **`172.16.9.18` 上一个开着的浏览器 tab** 停在那一页、
-**保持着 WS** ⇒ WS 的 **1 Hz 状态帧**调 `detector.snapshot()` ⇒ 每次都问
-一次「这个能力有没有实例」⇒ 于是每秒记一条 `REMOTE instance`。
+**本仓涉及的**：
 
-**已改**（2026-12-01，宿主仓 `app/core/llm/detector_base.py`）：
-frame infer / 就绪探针 / 点「开始」三处统一 `include_remote=False`
-⇒ **帧绝不外发**；本机没有该模型就**明确报「功能未启用」**（文案会说清
-「本机没有；远端有，但按规则不用」）⇒ 不再借对端。
-回归：宿主 `scripts/verify_vision_local_only.py`（29 条）。
+| 送出去的数据 | 位置 |
+|---|---|
+| **麦克风 / 音频文件** | `cards/qwen3_asr/service.py`（ASR：`_select_session` / `select_session` / `_probe_model_id`）⇒ 对端**确实有** `qwen3-asr`（`adopted`）⇒ 不带开关就一定会被它抢到 |
+| **聊天文本** | `cards/text_chat/service.py`（候选列表 + 取 session） |
+| **待审文本 / 图片** | `cards/content_review/service.py` |
+| **音色提取的上传音频** | `cards/tts/api.py::_worker_rpc_session` |
+| **TTS 就绪探针** | `cards/tts/service.py::_probe_capability_ready`（原来 `include_remote=True` ⇒ 页面说「就绪」但真合成失败） |
 
-⚠️ **同类路径还没改**（本轮只动「视觉定位」）：**视频内容检索**
-（`app/core/video/search.py`）、**视频深度估计**
-（`app/core/depth/depth_detector.py`）、**音频分析/omni**
-（`app/core/audio/multi_session.py`）⇒ 详见宿主仓 `AGENTS.md` 的同名章节。
+⚠️ **本机没跑对应模型时**，报错文案会直接说「本机已装 X，在**算力页**
+启用它即可」（见宿主 `registry._disabled_reason`）⇒ **不是永久不可用**。
+
+**回归**：宿主 `scripts/verify_local_only.py`（40 条，D 段用 AST 扫
+`app/` + **全部**插件仓 ⇒ 任何新增的 session 解析漏带开关都会红）。
 
 ---
 

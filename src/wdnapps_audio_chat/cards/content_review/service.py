@@ -447,7 +447,10 @@ class ContentReviewManager:
         reg = self._registry()
         mid = self._resolve_model(model_id)
         try:
-            session = reg.get_session_for_model(CAPABILITY, mid)
+            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+            # ⇒ 送审的**文字 / 图片**是用户的内容 ⇒ 不发给对端板子算。
+            session = reg.get_session_for_model(CAPABILITY, mid,
+                                                include_remote=False)
         except RuntimeError as exc:
             raise RuntimeError(
                 "决策模型未启用（%s 没有正在运行的实例）" % CAPABILITY

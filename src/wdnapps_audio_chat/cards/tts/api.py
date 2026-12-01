@@ -111,10 +111,15 @@ def _worker_rpc_session():
     和 :meth:`TtsSession._infer_one` 同一条路：算力配置页启用的实例。
     app 进程里 ``sess._backend`` 是 None（推理在 worker 进程），所以音色
     **提取**必须发到 worker 那边做。
+
+    ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）——
+    ⇒ 音色提取送上去的是**用户上传的音频** ⇒ 不发给对端板子。
+    ⇒ 与 ``TtsSession._resolve_session`` 同一把开关。
     """
     from app.core.compute.registry import get_registry
     from wdnai import SoftwareCapability
-    return get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+    return get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH,
+                                       include_remote=False)
 
 
 def _sanitize_voice_name(raw: str) -> str:

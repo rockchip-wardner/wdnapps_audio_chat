@@ -2034,7 +2034,7 @@ class _AsrManager:
             reg = peek_registry()
             if reg is None:
                 return ""
-            handles = reg.list_sessions(self.CAPABILITY, include_remote=True)
+            handles = reg.list_sessions(self.CAPABILITY, include_remote=False)
         except Exception:  # noqa: BLE001 — 查不到就当没启用
             return ""
         return (handles[0].model_id or "") if handles else ""
@@ -2842,11 +2842,17 @@ class _AsrManager:
 
     # -------------------------------------------------------------- 推理
     def _select_session(self):
-        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。"""
+        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+        ⇒ 送进来的是**麦克风 / 音频文件** ⇒ 不发给对端板子算。
+        ⇒ 对端**确实有** qwen3-asr（``adopted``）⇒ 不带这个开关就一定会
+        被它抢到 ⇒ 本机明明在跑也未必用本机。
+        """
         from app.core.compute.registry import get_registry
 
         registry = get_registry()
-        handles = registry.list_sessions(self.CAPABILITY, include_remote=True)
+        handles = registry.list_sessions(self.CAPABILITY, include_remote=False)
         if not handles:
             raise RuntimeError("功能未启用: {}".format(self.CAPABILITY))
         chosen = handles[0]
@@ -4323,11 +4329,15 @@ class _LiveAsrSession:
 
     # -------------------------------------------------------------- 生命周期
     def select_session(self):
-        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。"""
+        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。
+
+        ⚠️⚠️ **只许本机**（2026-12-01）—— 同 ``_select_session``：
+        音频是用户的数据 ⇒ 不发给对端板子。
+        """
         from app.core.compute.registry import get_registry
 
         registry = get_registry()
-        handles = registry.list_sessions(self.CAPABILITY, include_remote=True)
+        handles = registry.list_sessions(self.CAPABILITY, include_remote=False)
         if not handles:
             raise RuntimeError("功能未启用: {}".format(self.CAPABILITY))
         chosen = handles[0]

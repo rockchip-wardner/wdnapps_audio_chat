@@ -294,7 +294,7 @@ class _TextChatManager:
 
         try:
             handles = get_registry().list_sessions(
-                CAPABILITY, include_remote=True,
+                CAPABILITY, include_remote=False,
             )
         except Exception:  # noqa: BLE001
             handles = []
@@ -638,8 +638,10 @@ class _TextChatManager:
         last_error: Optional[RuntimeError] = None
         for model_id in _candidate_models():
             try:
+                # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的
+                # 服务**）⇒ 聊天内容是用户的数据 ⇒ 不发给对端板子算。
                 return model_id, reg.get_session_for_model(
-                    CAPABILITY, model_id,
+                    CAPABILITY, model_id, include_remote=False,
                 )
             except RuntimeError as e:
                 last_error = e
