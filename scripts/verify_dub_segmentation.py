@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# coding=utf-8
+"""回归：**配音导出的切句策略**（2026-12-01 用户拍板：方案 A+C，cap=30 字）。
+
+> 用户原话：「看到"配音导出"结果中，**句子比较长**，是否可以优化切句策略？
+> 在不破坏语义和保持句子流畅的情况下，优化切句策略，比如 **VAD** 以及
+> **标点**之类的？」
+
+⇒ **实现**（插件 `wdnapps_audio_chat/cards/qwen3_asr/`）：
+
+* ``pauses.py`` —— **停顿检测**（纯 numpy、零新依赖）：能量法找出音轨里的
+  静音段 ⇒ 切句时用来判断「这个标点处说话人是不是**真的停顿过**」；
+* ``service.py::_soft_split_words`` —— 超长的句**再按子句标点**切一刀，
+  切点**优先落在有真实停顿的位置**；
+* ``dub.py`` —— 只对**视频配音导出**传 ``sentence_max_chars=30`` +
+  停顿表（纯音频导出是「连续念完」的语义 ⇒ 不切）。
+
+跑法
+====
+
+.. code-block:: text
+
+    # 纯逻辑部分（不占 NPU）
+    <wdnwebui>/.venv/bin/python -u scripts/verify_dub_segmentation.py --no-npu
+
+    # 真机端到端（**走运行中的服务**）
+    <wdnwebui>/.venv/bin/python -u scripts/verify_dub_segmentation.py --http
+
+⚠️ **真机部分会真的产出文件**（落在 ``<resource_root>/uploads``）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import ssl
+import sys
+import time
+import urllib.request
+import wave
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+#: 宿主仓库根（``wdnwebui``）—— ``app.core.*`` 在那儿。
+_HOST = REPO.parent.parent.parent
+
+for p in (str(_HOST), str(REPO / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+_OK = 0
+_FAIL: list = []
+
+
+def check(name: str, cond: bool, extra: str = "") -> None:
+    global _OK
+    if cond:
+        _OK += 1
+        print(f"  \033[32mPASS\033[0m {name}")
+    else:
+        _FAIL.append(name)
+        print(f"  \033[31mFAIL\033[0m {name} {extra}")
+
+
+def section(title: str) -> None:
+    print(f"\n\033[1m{title}\033[0m")
+
+
+# --------------------------------------------------------------------------- #
+# A. 纯逻辑：停顿检测
+# --------------------------------------------------------------------------- #
+def part_a() -> None:
+    section("A. 纯逻辑：停顿检测（纯 numpy，无新依赖）")
+    import numpy as np
+
+    from wdnapps_audio_chat.cards.qwen3_asr import pauses as P
+
+    check("停顿模块存在且提供 detect_pauses / has_pause_at",
+          hasattr(P, "detect_pauses") and hasattr(P, "has_pause_at"),
+          f"得到 {P}")
+
+    # ---- 造一段「语音 + 静音 + 语音」⇒ 停顿位置应能找出来 ----
+    sr = 16000
+    tone = (np.sin(2 * np.pi * 200 * np.arange(sr) / sr) * 0.5)
+    pcm = np.concatenate([tone, np.zeros(sr // 2), tone]).astype("float32")
+    spans = P.detect_pauses(pcm, sr, min_silence_sec=0.15)
+    check("找出 1 段静音", len(spans) == 1, f"得到 {spans}")
+    if spans:
+        s, e = spans[0]
+        check("静音段位置正确（约 1.0~1.5 s）",
+              abs(s - 1.0) <= 0.06 and abs(e - 1.5) <= 0.06,
+              f"得到 {s:.3f}~{e:.3f}")
+
+    # ---- 太短的静音不算停顿 ----
+    pcm2 = np.concatenate([tone, np.zeros(sr // 10), tone]).astype("float32")
+    check("短于下限的静音**不算**停顿",
+          len(P.detect_pauses(pcm2, sr, min_silence_sec=0.15)) == 0,
+          f"得到 {P.detect_pauses(pcm2, sr, min_silence_sec=0.15)}")
+
+    # ---- has_pause_at 的容差 ----
+    spans2 = [(10.0, 10.4)]
+    check("容差内命中", P.has_pause_at(10.3, spans2))
+    check("容差外不命中", not P.has_pause_at(10.9, spans2))
+    check("空表不命中", not P.has_pause_at(10.0, None))
+
+    # ---- WAV 读取（流式）----
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="qwen3-pause-")) / "t.wav"
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((pcm * 32767).astype("<i2").tobytes())
+    spans3 = P.detect_pauses_from_wav(tmp)
+    check("从 WAV 里也能找出同一段静音", len(spans3) == 1, f"得到 {spans3}")
+    check("WAV 路径的结果与内存版一致",
+          bool(spans3) and abs(spans3[0][0] - spans[0][0]) <= 0.06,
+          f"{spans3} vs {spans}")
+
+
+# --------------------------------------------------------------------------- #
+# B. 纯逻辑：软切句
+# --------------------------------------------------------------------------- #
+LONG = ("为所欲用，他们都说这个刷、刷、刷、刷短视频哈，哎，哥们儿，现在我倒觉得，"
+        "我没有分别，因为我现在三个桌子摆几十本书，我也是一天看一段。")
+
+
+def part_b() -> None:
+    section("B. 纯逻辑：超长句按子句标点再切（+ 优先切在有停顿处）")
+    from wdnapps_audio_chat.cards.qwen3_asr import service as S
+
+    def _words(text):
+        ws = S._split_sub_words(text)
+        n = max(1, len(text))
+        return [(w, i / n * 30.0, (i + 1) / n * 30.0)
+                for i, w in enumerate(ws)]
+
+    # ---- ① max_chars=0 ⇒ 完全不变 ----
+    segs = S._soft_split_words(_words(LONG), 0, None)
+    check("max_chars=0 ⇒ 不切（现状不变）", len(segs) == 1, f"得到 {len(segs)} 段")
+
+    # ---- ② cap=30 ⇒ 切成几段，每段都在标点处结束 ----
+    segs = S._soft_split_words(_words(LONG), 30, None)
+    texts = ["".join(c[0]["text"] for c in s).strip() for s in segs]
+    check("超长的句被切开了（>1 段）", len(segs) > 1, f"得到 {len(segs)} 段")
+    check("每段都以**标点**结尾（绝不切在词中间）",
+          all(t[-1] in "，、；：,;:。！？!?.…" for t in texts if t),
+          f"得到 {[t[-1] for t in texts]}")
+    check("每段都不短于 12 字（不切出碎片）",
+          all(len(t) >= 12 for t in texts),
+          f"得到 {[len(t) for t in texts]}")
+    check("没有一段超过 cap 的 1.4 倍",
+          all(len(t) <= int(30 * 1.4) for t in texts),
+          f"得到 {[len(t) for t in texts]}")
+    check("切完的段拼起来 == 原句（没有丢字）",
+          "".join(texts) == LONG.replace(" ", ""),
+          f"得到 {''.join(texts)[:40]}…")
+
+    # ---- ③ 没有子句标点的句 ⇒ **不切**（绝不切词）----
+    nos = "这是一段完全没有标点符号的长句子用来验证不会被硬切开的情况"
+    segs = S._soft_split_words(_words(nos), 30, None)
+    check("没有子句标点 ⇒ **不切**（宁可长也不切词）",
+          len(segs) == 1, f"得到 {len(segs)} 段")
+
+    # ---- ④ 短句不动 ----
+    short = "其实存在着一种高手。"
+    segs = S._soft_split_words(_words(short), 30, None)
+    check("短句不动", len(segs) == 1, f"得到 {len(segs)} 段")
+
+    # ---- ⑤ 「优先切在有停顿处」----
+    #
+    # 造三个子句（13 / 16 / 9 字）⇒ 两个候选切点（累计 14 与 31）⇒
+    # cap=28 ⇒ **不带**停顿表时目标长度更靠近第二个逗号（31）⇒ 带停顿表
+    # （停顿在第一个逗号上）⇒ 切点应挪到**第一个**逗号。
+    parts = ["甲乙丙丁戊己庚辛壬癸子丑寅",
+             "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳",
+             "甲乙丙丁戊己庚辛壬"]
+    txt = "，".join(parts) + "。"
+    words = S._split_sub_words(txt)
+    timed = [(w, i * 0.1, (i + 1) * 0.1) for i, w in enumerate(words)]
+    comma_idx = [i for i, (w, _s, _e) in enumerate(timed)
+                 if (w["text"] or "").strip().endswith("，")]
+    if len(comma_idx) < 2:
+        check("构造失败：句子里没有两个逗号", False)
+        return
+    t_first = timed[comma_idx[0]][2]
+    segs_p = S._soft_split_words(timed, 28, [(t_first - 0.05, t_first + 0.05)])
+    segs_n = S._soft_split_words(timed, 28, None)
+    txt_p = ["".join(c[0]["text"] for c in s).strip() for s in segs_p]
+    txt_n = ["".join(c[0]["text"] for c in s).strip() for s in segs_n]
+    check("给了停顿表 ⇒ 切点挪到了「有停顿」的那个逗号上",
+          txt_p != txt_n and txt_p[0].endswith(parts[0] + "，"),
+          f"有停顿: {txt_p} / 无停顿: {txt_n}")
+
+    # ---- ⑥ 源码级 ----
+    src = (REPO / "src" / "wdnapps_audio_chat" /
+           "cards" / "qwen3_asr" / "dub.py").read_text(encoding="utf-8")
+    check("dub.py 传了 sentence_max_chars", "sentence_max_chars=" in src, "")
+    check("**只对视频**生效（音频导出传 0）",
+          'if job.kind == "video" else 0' in src, "")
+    check("dub.py 传了停顿表", "pause_spans=pause_spans" in src, "")
+    svc = (REPO / "src" / "wdnapps_audio_chat" /
+           "cards" / "qwen3_asr" / "service.py").read_text(encoding="utf-8")
+    check("service.py 有软切句函数", "_soft_split_words" in svc, "")
+    check("service.py 的切句入口带 max_chars / pause_spans",
+          "max_chars: int = 0" in svc and "pause_spans" in svc, "")
+
+
+# --------------------------------------------------------------------------- #
+# C. 真机端到端
+# --------------------------------------------------------------------------- #
+BASE = "https://127.0.0.1:8000"
+_CTX = ssl.create_default_context()
+_CTX.check_hostname = False
+_CTX.verify_mode = ssl.CERT_NONE
+
+#: 真机验证用的素材（用户指定：**中间 3 分钟**那一条）。
+VIDEO = "/userdata/assets/uploads/圆桌派_EP01_中间3分钟_含音频.mp4"
+
+
+def _api(method: str, path: str, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data,
+        headers={"Content-Type": "application/json"}, method=method)
+    with urllib.request.urlopen(req, timeout=60, context=_CTX) as r:
+        return json.loads(r.read().decode())
+
+
+def _wait_job(job_id: str, limit: float = 2400.0) -> dict:
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        st = _api("GET", "/api/qwen3-asr/dub/status")
+        if str(st.get("id") or "") == job_id and st.get("state") in (
+                "done", "error", "stopped"):
+            return st
+        time.sleep(3.0)
+    return _api("GET", "/api/qwen3-asr/dub/status")
+
+
+def part_c() -> None:
+    section("C. 真机端到端：切句后的配音导出")
+    if not Path(VIDEO).is_file():
+        check("源视频存在（%s）" % VIDEO, False, "找不到测试素材")
+        return
+
+    d = _api("POST", "/api/qwen3-asr/dub/start",
+             {"kind": "video", "path": VIDEO, "target_lang": "en",
+              "ref_speaker": "news_female"})
+    check("接口接受了作业", d.get("ok"), f"得到 {d}")
+    st = _wait_job(str(d.get("id") or ""))
+    print("  状态:", st.get("state"), "|", st.get("phase"), "|",
+          st.get("error") or "")
+    check("作业成功", st.get("state") == "done",
+          f"得到 {st.get('state')} {st.get('error')}")
+    if st.get("state") != "done":
+        return
+
+    sents = st.get("sentences") or []
+    check("拿到了逐句结果", len(sents) > 0, f"得到 {len(sents)}")
+    if not sents:
+        return
+
+    # ---- ① 段数：切完应该明显变多（原来 31 句） ----
+    n = len(sents)
+    check("段数变多（切句生效了，原来 31 句）", n >= 36, f"得到 {n} 句")
+    check("段数没有失控（≤ 70）", n <= 70, f"得到 {n} 句")
+    print("  段数: %d（切句前 31）" % n)
+
+    # ---- ② 最长的一段：原来 120 字 ⇒ 现在应该 ≤ 40 ----
+    lens = sorted(len((s.get("orig") or "").strip()) for s in sents)
+    longest = lens[-1] if lens else 0
+    check("**最长的一段 ≤ 40 字**（原来 120 字）", longest <= 40,
+          f"得到 {longest} 字")
+    over40 = [l for l in lens if l > 40]
+    check("没有一段超过 40 字", not over40, f"得到 {over40[:5]}")
+    print("  段长: 中位 %d 字 / 最长 %d 字" % (lens[len(lens) // 2], longest))
+
+    # ---- ③ 每段都以标点结尾（不切在词中间） ----
+    bad = [s.get("orig", "")[-12:] for s in sents
+           if (s.get("orig") or "").strip()
+           and (s.get("orig") or "").strip()[-1] not in "，、；：,;:。！？!?.…"]
+    check("每段都以标点结尾（绝不切在词中间）", not bad, f"得到 {bad[:3]}")
+
+    # ---- ④ 变速比仍然全局统一（切句不许破坏「固定节奏」） ----
+    tempos = [float(s.get("tempo") or 1.0) for s in sents
+              if (s.get("trans") or "").strip()]
+    if tempos:
+        check("**所有句子的变速比仍然完全相同**（固定节奏没被破坏）",
+              (max(tempos) - min(tempos)) <= 1e-6,
+              f"得到 {min(tempos):.4f}~{max(tempos):.4f}")
+        print("  全局变速比: %.4f（%d 句一致）" % (tempos[0], len(tempos)))
+
+    # ---- ⑤ 等长不受影响 ----
+    video = st.get("video_path") or ""
+    if video and Path(video).is_file():
+        import av
+        c = av.open(video)
+        vs = next((s for s in c.streams if s.type == "video"), None)
+        aus = next((s for s in c.streams if s.type == "audio"), None)
+        vdur = (float(vs.duration or 0) * float(vs.time_base or 1)) if vs else 0
+        adur = (float(aus.duration or 0) * float(aus.time_base or 1)) if aus else 0
+        c.close()
+        c = av.open(VIDEO)
+        svs = next((s for s in c.streams if s.type == "video"), None)
+        sdur = (float(svs.duration or 0) * float(svs.time_base or 1)) if svs else 0
+        c.close()
+        check("**视频轨 == 源长**（等长没被切句破坏）",
+              sdur > 0 and abs(vdur - sdur) <= 0.5,
+              f"导出 {vdur:.3f} s / 源 {sdur:.3f} s")
+        check("**音轨 == 源长**", sdur > 0 and abs(adur - sdur) <= 0.5,
+              f"音轨 {adur:.3f} s / 源 {sdur:.3f} s")
+
+    # ---- ⑥ 「未翻译」的句子数不能变多（切细 ⇒ 指代风险） ----
+    untranslated = [s for s in sents
+                    if not (s.get("trans") or "").strip()
+                    and (s.get("orig") or "").strip()]
+    check("没翻出来的句子不多（切细没有把译文搞坏）",
+          len(untranslated) <= 4, f"得到 {len(untranslated)} 句")
+    for s in untranslated[:5]:
+        print("     未翻译:", (s.get("orig") or "")[:30])
+
+    for w in st.get("warnings") or []:
+        print("  ⚠️", w)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument("--no-npu", action="store_true", help="只跑纯逻辑部分")
+    ap.add_argument("--http", action="store_true", help="跑真机端到端")
+    args = ap.parse_args()
+
+    print("\033[1m配音导出切句策略 回归\033[0m")
+    part_a()
+    part_b()
+    if args.http:
+        part_c()
+    else:
+        print("\n（真机端到端没跑：加 --http）")
+
+    print("\n\033[1m结果\033[0m: 通过 %d，失败 %d" % (_OK, len(_FAIL)))
+    for f in _FAIL:
+        print("  FAIL:", f)
+    return 1 if _FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
