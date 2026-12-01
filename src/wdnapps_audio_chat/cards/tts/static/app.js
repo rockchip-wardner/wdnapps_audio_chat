@@ -645,8 +645,26 @@ const TTS = {
 
   render(snap) {
     this.lastSnap = snap;
+    // ⚠️⚠️ **归属**（2026-12-01）—— ``TtsSession`` 是**共享单例** ⇒
+    // 同传队列 / **配音导出** / 数字人在跑时，snapshot 的 busy/running
+    // **也是 true** ⇒ 这张卡会误以为「**自己在**合成」⇒
+    //   ① 页面显示「正在合成」、把「停止」按钮点亮；
+    //   ② 离开页面时 `DemoGuard` POST `/api/tts/stop`
+    //      （manifest 的 `demo_guard.stop_endpoints`）⇒
+    //      **把别人的生成停掉** ⇒ 配音导出报
+    //      「RuntimeError: generation stopped」⇒ **整单作废**
+    //      （2026-12-01 真机实测）。
+    //
+    // ⇒ 所以只有 **`owner` 是自己**时，busy/running 才算「本卡在跑」。
+    const owner = snap.owner || "";
+    const mine = !owner || owner === "card";
+    const view = mine
+      ? snap
+      : Object.assign({}, snap, { busy: false, running: false, state: "idle" });
     if (typeof DemoGuard !== "undefined") {
-      DemoGuard.report("tts", { session: snap });
+      // ⚠️ **上报的是 `view`**（掩掉别人的活）⇒ DemoGuard 不会因为
+      // 「别人在跑」而武装 stop ⇒ 离开页面**不会**打断配音导出。
+      DemoGuard.report("tts", { session: view });
     }
     const banner = document.getElementById("tts-unavailable");
     const reasonEl = document.getElementById("tts-unavailable-reason");
@@ -658,13 +676,24 @@ const TTS = {
 
     if (dataEl) dataEl.textContent = JSON.stringify(snap, null, 2);
 
-    const isBusy = snap.busy === true || snap.running === true || snap.state === "loading" || snap.state === "running";
-    const isRunning = snap.running === true;
+    // ⚠️ **「本卡在跑」 vs 「整个 session 在跑」**（2026-12-01）
+    //   * `busyMine` —— busy/running 来自**掩过的** `view` ⇒ 只在
+    //     **本卡自己**发起的那一轮时为 true ⇒ 用来点「停止」。
+    //   * `busyAny` —— 真实的 `snap.busy` ⇒ **任何人**在跑时都要禁用
+    //     「开始」（否则点了会撞 503「TTS 正在运行或正在清理」）。
+    const isBusy = view.busy === true || view.running === true
+      || view.state === "loading" || view.state === "running";
+    const busyAny = snap.busy === true || snap.running === true
+      || snap.state === "loading" || snap.state === "running";
+    const isRunning = view.running === true;
     const capReady = snap.capability_ready !== false;
     // 「本机有这个能力的实例但还在加载」—— 与「压根没启用」是两回事，
     // 混成一句话会让用户以为自己没开模型，其实模型正在起来。
     const capLoading = Array.isArray(snap.capability_loading)
       && snap.capability_loading.length > 0;
+    // ⚠️ **别人正在用语音模型**（同传 / 配音导出 / 数字人）——
+    //    要**说清楚**，否则用户看到「开始」点不动会以为坏了。
+    const foreignOwner = (!mine && busyAny) ? (owner || "其它功能") : "";
 
     if (banner && reasonEl) {
       if (snap.available === false) {
@@ -681,23 +710,31 @@ const TTS = {
     }
 
     if (startBtn) {
-      startBtn.disabled = isBusy || snap.available === false || !capReady;
-      startBtn.title = capReady
-        ? ""
-        : (capLoading
-            ? "模型正在加载中，请稍候"
-            : "功能未启用：请先在算力配置启用 [TTS] 文字转语音模型");
+      startBtn.disabled = busyAny || snap.available === false || !capReady;
+      startBtn.title = foreignOwner
+        ? `语音模型正被「${foreignOwner}」占用，稍后再试`
+        : (capReady
+            ? ""
+            : (capLoading
+                ? "模型正在加载中，请稍候"
+                : "功能未启用：请先在算力配置启用 [TTS] 文字转语音模型"));
     }
     if (stopBtn) {
+      // ⚠️ **只有本卡自己的活才让点「停止」** ⇒ 不会误停别人的生成。
       stopBtn.disabled = !isBusy;
+      stopBtn.title = foreignOwner
+        ? `当前这一轮由「${foreignOwner}」发起，不属于本卡`
+        : "";
     }
 
     if (lineEl) {
-      lineEl.textContent = `状态: ${snap.state}` + (snap.error ? ` · ${snap.error}` : "");
+      lineEl.textContent = `状态: ${view.state}` + (snap.error ? ` · ${snap.error}` : "");
     }
 
     if (metaEl) {
-      metaEl.textContent = this.formatMeta(snap);
+      metaEl.textContent = foreignOwner
+        ? `语音模型正被「${foreignOwner}」占用（本卡空闲）`
+        : this.formatMeta(view);
     }
   },
 

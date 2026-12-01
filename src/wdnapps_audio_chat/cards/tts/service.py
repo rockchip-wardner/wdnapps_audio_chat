@@ -646,6 +646,45 @@ class TtsSession:
 
     HISTORY_MAX = 50
 
+    # ------------------------------------------------------------------ #
+    # **归属**（owner）——「当前这一轮是谁发起的」（2026-12-01 加）
+    # ------------------------------------------------------------------ #
+    #
+    # ⚠️⚠️ **为什么要有它**（真机实测：配音导出整单失败）——
+    #
+    # `TtsSession` 是**模块级单例** ⇒ **三个消费者共用同一个 session**：
+    #
+    # | 消费者 | 入口 |
+    # |---|---|
+    # | 语音生成卡页面 | `POST /api/tts/start` → `start()` |
+    # | 数字人流式作业 | `tts.start(req)` |
+    # | 同传队列 / **配音导出** | `run_queued()`（`tts_bridge.synthesize_pcm`） |
+    #
+    # ⇒ 而 `stop()` 最后一步是 **`sess.stop()`** ⇒ 它停的是 **worker 里
+    # 正在飞的那次推理**，**不管这轮是谁发起的** ⇒
+    # **A 停 B 的活**。
+    #
+    # ⚠️ **实测的故障链**（2026-12-01 07:24~07:29）：
+    # ① 配音导出在跑（`run_queued` ⇒ owner=queue）；
+    # ② 用户在**另一个标签页**打开了语音生成卡 ⇒ 那张卡轮询
+    #    `GET /api/tts/` ⇒ 看到的是**共享**的 `busy=true`
+    #    ⇒ **它以为「这张卡自己在合成」**；
+    # ③ 用户离开那个标签页 ⇒ 前端 `DemoGuard` 触发
+    #    `POST /api/tts/stop`（manifest 的 `demo_guard.stop_endpoints`）；
+    # ④ `stop()` → `sess.stop()` ⇒ **把配音导出正在飞的那次推理取消了**
+    #    ⇒ 回包 `stopped=True` ⇒ `RuntimeError: generation stopped`
+    #    ⇒ `synthesize_pcm` 不重试这类错 ⇒ **整个导出作业作废**。
+    #
+    # ⇒ 所以：**「停止」必须按 owner 限定作用域** ——
+    #    卡片页的「停止」只停**卡片自己发起的那一轮**；
+    #    数字人的「停止」只停**数字人自己发起的那一轮**；
+    #    队列/配音导出的活**谁都停不了**（它们有自己的停止入口：
+    #    `POST /api/qwen3-asr/interp/stop` 走的是 `interp` 自己的
+    #    `_stop` 事件 + `queue_clear()`，**不经过** `TtsSession.stop()`）。
+    OWNER_CARD          = "card"
+    OWNER_DIGITAL_HUMAN = "digital-human"
+    OWNER_QUEUE         = "queue"
+
     def __init__(self, model_dir: Optional[Path] = None) -> None:
         # ``_lock`` is ``RLock`` because ``stop()`` returns ``snapshot()``
         # from inside its critical section; a plain ``Lock`` would
@@ -657,6 +696,10 @@ class TtsSession:
         self._request: Optional[TTSRequest] = None
         self._worker: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        # ⚠️ **当前这一轮归谁**（"" = 空闲 / 没有归属）。
+        # ⇒ `stop(owner=X)` 只在 `self._owner == X` 时才真的停
+        #    （见上面那段「为什么要有它」）。
+        self._owner: str = ""
 
         # Active SDK session is owned by ComputeRegistry (算力配置) — see
         # ``app/services/compute_registry.py``. TtsSession no longer
@@ -881,6 +924,11 @@ class TtsSession:
                 "model_dir_exists": self._model_dir.is_dir(),
                 "running":        self._state == self.STATE_RUNNING,
                 "busy":           self._state in (self.STATE_LOADING, self.STATE_RUNNING),
+                # ⚠️ **归属**（2026-12-01）——「当前这一轮是谁发起的」。
+                # ⇒ 前端据此判断「这轮是不是**本卡**的」⇒ 配音导出在跑时，
+                #    语音生成卡**不该**显示「正在合成」**也不该**在离开页面时
+                #    POST `/api/tts/stop`（那会打断别人的生成）。
+                "owner":          self._owner,
                 "frames":         self._frames,
                 "audio_sec":      round(self._audio_sec, 3),
                 "elapsed":        round(self._elapsed, 3),
@@ -1130,7 +1178,16 @@ class TtsSession:
         self._broadcast(self.snapshot())
 
     # ------------------------------------------------------------------ #
-    def start(self, req: TTSRequest) -> dict:
+    def start(self, req: TTSRequest, owner: str = OWNER_CARD) -> dict:
+        """发起一次合成。
+
+        ⚠️ ``owner``（2026-12-01 加）——「**这一轮归谁**」⇒ 决定谁能停它。
+        * ``OWNER_CARD``（默认）—— 语音生成卡页面（`POST /api/tts/start`）；
+        * ``OWNER_DIGITAL_HUMAN`` —— 数字人流式作业；
+        * ``OWNER_QUEUE`` —— 同传队列 / 配音导出（走 ``run_queued()``）。
+
+        ⇒ **别人发起的活，别人 stop 不掉**（见类注释里那段故障链）。
+        """
         if not self.available:
             raise RuntimeError(f"TTS 不可用: {self._init_error}")
         if not (req.text or "").strip():
@@ -1153,6 +1210,9 @@ class TtsSession:
             self._elapsed = 0.0
             self._output = None
             self._request = req
+            # ⚠️ **记下这一轮归谁**（2026-12-01）⇒ `stop(owner=X)` 才知道
+            #    自己有没有资格停它。
+            self._owner = str(owner or self.OWNER_CARD)
             self._run_first_pcm_t = None
             with self._run_pcm_lock:
                 self._run_pcm_chunks = []
@@ -1259,7 +1319,10 @@ class TtsSession:
         # 起 worker 线程，PCM 分片随时可能到。
         self._chunk_sink = sink
         try:
-            self.start(req)
+            # ⚠️ **owner=queue**（2026-12-01）—— 同传队列与**配音导出**
+            #    都走这条路 ⇒ 这一轮**不属于**语音生成卡 ⇒ 卡片页的
+            #    「停止」**不许**停它（否则配音导出整单失败）。
+            self.start(req, owner=self.OWNER_QUEUE)
             deadline = time.time() + 180.0
             while time.time() < deadline:
                 with self._lock:
@@ -1271,10 +1334,36 @@ class TtsSession:
             self._chunk_sink = None
         return self.snapshot()
 
-    def stop(self) -> dict:
+    def stop(self, owner: Optional[str] = None) -> dict:
+        """停掉**当前这一轮**。
+
+        ⚠️⚠️ **``owner``（2026-12-01 加）——「停止」必须按归属限定作用域**。
+        真机实测的故障：配音导出在跑时，用户离开**另一个标签页**的
+        语音生成卡 ⇒ 前端 `DemoGuard` POST `/api/tts/stop` ⇒ 这里
+        ``sess.stop()`` ⇒ **把配音导出正在飞的推理取消了** ⇒
+        ``RuntimeError: generation stopped`` ⇒ **整个导出作业作废**。
+
+        ⇒ 现在：``owner`` 给了就**只停归属相同的那一轮**；不给
+          （内部 ``close()`` 用）才停当前这一轮。
+
+        ⚠️ **队列/配音导出的活停不掉**是**故意的** —— 它们有自己的
+        停止入口（``POST /api/qwen3-asr/interp/stop`` 走 ``interp``
+        自己的 ``_stop`` 事件 + ``queue_clear()``，**不经过**这里）。
+        """
         with self._lock:
             if self._state not in (self.STATE_LOADING, self.STATE_RUNNING):
                 return self.snapshot()
+            # ⚠️ **归属不对 ⇒ 不许停**（这一轮是别人的活）。
+            if owner is not None and self._owner and self._owner != owner:
+                snap = self.snapshot()
+                snap["stopped"] = False
+                snap["note"] = (
+                    "当前这一轮由「{}」发起 ⇒ 不是「{}」的活 ⇒ 没停。"
+                    "（配音导出/同传有自己的停止入口）"
+                ).format(self._owner, owner)
+                LOG.info("tts_session: 忽略 owner=%s 的停止（当前 owner=%s）",
+                         owner, self._owner)
+                return snap
             self._state = self.STATE_STOPPED
             self._error = ""
         self._stop_event.set()

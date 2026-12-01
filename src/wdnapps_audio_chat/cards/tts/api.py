@@ -35,6 +35,7 @@ from wdnapps_audio_chat.cards.tts.service import (
     PLAY_DEVICE,
     PLAY_TARGETS,
     TTSRequest,
+    TtsSession,
     VOICE_PREVIEW_DIR,
     default_ref_speaker,
     get_session,
@@ -751,7 +752,20 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
 
 @router.post("/stop")
 async def tts_stop() -> dict:
-    return get_session().stop()
+    """停掉**这张卡自己发起的那一轮**。
+
+    ⚠️⚠️ **owner="card"**（2026-12-01）—— ``TtsSession`` 是**共享单例** ⇒
+    同传队列 / **配音导出** 也用同一个 session ⇒ 无条件停会把**别人的活**
+    停掉。
+    ⇒ **真机实测的故障**：配音导出跑到一半，用户离开**另一个标签页**的
+    语音生成卡 ⇒ 前端 ``DemoGuard``（因为看到共享的 ``busy=true``）
+    POST ``/api/tts/stop`` ⇒ 配音导出报
+    ``RuntimeError: generation stopped`` ⇒ **整单作废**。
+
+    ⇒ 现在这个端点**只停 owner=card 的那一轮** ⇒ 别人的活不受影响。
+    （响应里带 ``stopped=False`` + ``note`` 说明「没停、为什么没停」。）
+    """
+    return get_session().stop(owner=TtsSession.OWNER_CARD)
 
 
 # --------------------------------------------------------------------------- #
