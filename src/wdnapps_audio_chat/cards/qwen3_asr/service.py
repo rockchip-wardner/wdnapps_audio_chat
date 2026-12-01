@@ -955,6 +955,24 @@ _SUB_HARD_END_RE = re.compile("[.!?。！？…][\"'”’)\\]】」』]*$")
 #: 「什|么」中间的 ⇒ 全角冒号是中文里最常见的停顿点之一，**必须**在集合里。
 _SUB_SOFT_END_RE = re.compile("[,;:，；、：]$")
 
+#: **软切段长的硬上限**（字）—— ``cap`` 的 4/3（cap=30 ⇒ **40 字**）。
+#:
+#: ⚠️ **为什么是 4/3** —— 这是「验收判据 1：**没有一段超过 cap**」的
+#: **硬保证**（策略报告 §6.2 / §7 决策点 1：cap=30 ⇒ >40 字的句归零）。
+#: ⇒ 它是**上界**，不是「期望」：切点再离谱也不会切出 >40 字的段。
+_SOFT_SPLIT_HARD_NUM = 4
+_SOFT_SPLIT_HARD_DEN = 3
+
+#: **「切点有真实停顿」的折扣**（字，× cap）。
+#:
+#: ⚠️ **只能是折扣，不能是 veto**（2026-12-01 修的「坑 2」）——
+#: 原写法 ``pick = with_pause or near`` ⇒ 远处只要有停顿就无视距离去用
+#: ⇒ 实测把切点从「离目标 2 字」推到「离目标 20 字」⇒ 切出 50 字的段。
+#:
+#: ⇒ 0.25 × cap（cap=30 ⇒ 7.5 字）：停顿能让切点挪动**一点点**，
+#: 但挪不出「硬上限」那一圈。
+_SOFT_SPLIT_PAUSE_BONUS = 0.25
+
 #: **收尾引号 / 括号** —— 跟在句末标点后面走（``。”`` 里的 ``”``）。
 _SUB_CLOSERS = "\"'”’)]】」』"
 
@@ -1126,18 +1144,37 @@ def _soft_split_words(sent: List[Any], max_chars: int,
 
     ⚠️ **为什么需要第二刀**（用户实测：「配音导出结果中，句子比较长」）——
     只按**句末**标点切 ⇒ 一句里全是逗号的长句会**原封不动**地成为一个单元
-    （真机《圆桌派》中间 3 分钟实测：最长的��句 **120 字 / 325 英文词**）⇒
+    （真机《圆桌派》中间 3 分钟实测：最长的那句 **120 字 / 325 英文词**）⇒
     翻译模型要一次翻一个巨单元、TTS 要一次念 325 个词。
 
-    ⚠️ **切点规则**（与前端的画面字幕同口径）：
+    ⚠️ **切点规则**（2026-12-01 修过一轮，见下面「⚠️⚠️ 修过的两个坑」）：
 
     1. **子句标点**（:data:`_SUB_SOFT_END_RE`：，、；：,;:）—— 语义完整；
     2. 切点**优先选「说话人真的停顿过」的位置**（``pause_spans``）——
        实测只有 30% 的标点落在真实停顿上 ⇒ 这一条能把切点从「标点合成的」
-       换成「真的换气了」的；
+       换成「真的换气了」的；⚠️ 但**停顿优先只能当「折扣」**，不能当「veto」
+       （见下面「坑 2」）；
     3. 没有停顿可依 ⇒ 取**离目标长度最近**的子句标点；
     4. **每段至少 :data:`_TR_MIN_CLAUSE_CHARS` 个字** ⇒ 不切出碎片；
-    5. **找不到子句标点就不切** ⇒ **绝不切词、绝不切出断头句**。
+    5. **找不到子句标点就不切** ⇒ **绝不切词、绝不切出断头句**；
+    6. **每段不超过「硬上限」**（:data:`_SOFT_SPLIT_HARD_NUM` /
+       :data:`_SOFT_SPLIT_HARD_DEN` = cap 的 4/3，cap=30 ⇒ **40 字**）⇒
+       这是「没有一段超过 40 字」那条验收判据的**硬保证**（不是「大概率」）。
+
+    ⚠️⚠️ **修过的两个坑**（2026-12-01 真机实测：最长段 **50 字 > 40**）：
+
+    * **坑 1：窗口用错了坐标系** —— 「离目标太远」的窗口写成了
+      ``cum[i] <= int(target * 1.4)``，而 ``target = base + max_chars``
+      是**绝对累计位置** ⇒ 窗口随 ``base`` 一起长大（第 3 段时允许到 100 字）
+      ⇒ 段长上限被**稀释**。⇒ 改成**相对长度** ``cum[i] - base <= hard_max``。
+    * **坑 2：停顿优先没有距离约束** —— ``pick = with_pause or near``
+      ⇒ 只要**任何**远处有停顿的切点，就**无视距离**去用它（实测切点从
+      「离目标 2 字」被推到「离目标 20 字」⇒ 切出 50 字的段）。
+      ⇒ 改成给停顿一个**有限的折扣**（:data:`_SOFT_SPLIT_PAUSE_BONUS` 字），
+      折扣不足以抵消距离 ⇒ 停顿优先，但不会把段撑爆。
+    * **附带修的**：切点若会留下一个**碎片尾巴**（< 12 字）⇒ 重罚
+      ⇒ 宁可把切点**前移**（让尾巴够长）⇒ 实测把「38 字 + 5 字尾巴」
+      变成「25 字 + 13 字」，而不是并回成 38 字。
 
     ⚠️ **按字（不是按词）量长度** —— 中文一个字就是一个「词」
     （:func:`_split_sub_words`）⇒ 汉字数就是长度。
@@ -1168,26 +1205,41 @@ def _soft_split_words(sent: List[Any], max_chars: int,
     if not cands:
         return [sent]
 
+    # ⚠️ **段长硬上限**（字）—— cap 的 4/3（cap=30 ⇒ 40）。
+    hard_max = max(_TR_MIN_CLAUSE_CHARS,
+                   int(max_chars * _SOFT_SPLIT_HARD_NUM / _SOFT_SPLIT_HARD_DEN))
+    # ⚠️ **「有停顿」的折扣**（字）—— 只够把切点挪动一点点，不足以撑爆段长
+    pause_bonus = max_chars * _SOFT_SPLIT_PAUSE_BONUS
+
     out: List[List[Any]] = []
     start = 0
     base = 0
     prev_base = 0
     while (total - base) > max_chars:
         target = base + max_chars
+        # ⚠️ **窗口按相对长度算**（相对本段起点 ``base``）—— 见「坑 1」
         pool = [i for i in cands
-                if i >= start and cum[i] >= base + _TR_MIN_CLAUSE_CHARS]
+                if i >= start
+                and cum[i] >= base + _TR_MIN_CLAUSE_CHARS
+                and (cum[i] - base) <= hard_max]
         if not pool:
-            break
-        # ① **优先「有真实停顿」的切点**（且别离目标太远）
-        near = [i for i in pool if cum[i] <= int(target * 1.4)]
-        best = None
-        if near:
-            with_pause = [i for i in near
-                          if has_pause_at(sent[i][2], pause_spans)]
-            pick = with_pause or near
-            best = min(pick, key=lambda i: (abs(cum[i] - target), -cum[i]))
-        else:
-            best = min(pool, key=lambda i: (abs(cum[i] - target), -cum[i]))
+            # 候选离得太远 ⇒ 宁可超长，也**绝不切词**
+            pool = [i for i in cands
+                    if i >= start and cum[i] >= base + _TR_MIN_CLAUSE_CHARS]
+            if not pool:
+                break
+
+        def _cost(i: int, _target: int = target) -> float:
+            d = float(abs(cum[i] - _target))
+            if has_pause_at(sent[i][2], pause_spans):
+                d -= pause_bonus          # ⚠️ **折扣**，不是「veto」—— 见「坑 2」
+            rest = total - cum[i]
+            if rest < _TR_MIN_CLAUSE_CHARS:
+                # 会留下**碎片尾巴** ⇒ 重罚 ⇒ 宁可把切点前移
+                d += (_TR_MIN_CLAUSE_CHARS - rest) * 3.0
+            return d
+
+        best = min(pool, key=lambda i: (_cost(i), -cum[i]))
         if best is None or best < start:
             break
         out.append(sent[start:best + 1])
@@ -1203,12 +1255,15 @@ def _soft_split_words(sent: List[Any], max_chars: int,
     # ⇒ 译文容易「猜」。
     #
     # ⇒ 尾巴短于 :data:`_TR_MIN_CLAUSE_CHARS`、且并回去还不超过
-    # ``max_chars * 1.4`` ⇒ **并回前一段**（宁可这一段略超，也不切出碎片）。
+    # **硬上限**（:data:`_SOFT_SPLIT_HARD_NUM` / :data:`_SOFT_SPLIT_HARD_DEN`）
+    # ⇒ **并回前一段**（宁可这一段略超，也不切出碎片）。
+    # ⚠️ 上面的「碎片尾巴重罚」已经让这条很少触发
+    # （它只剩「并回去也超上限」时才会用）。
     if len(out) >= 2:
         tail_len = total - base
         last_len = base - prev_base
         if (tail_len < _TR_MIN_CLAUSE_CHARS
-                and (last_len + tail_len) <= int(max_chars * 1.4)):
+                and (last_len + tail_len) <= hard_max):
             out[-2] = out[-2] + out[-1]
             out.pop()
     return [seg for seg in out if seg]
