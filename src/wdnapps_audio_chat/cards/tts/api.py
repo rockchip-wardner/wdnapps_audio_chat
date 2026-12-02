@@ -831,6 +831,14 @@ async def tts_queue_submit(payload: Optional[dict] = Body(None)) -> dict:
             stream_id=str(payload.get("stream_id") or ""),
             play_to=str(payload.get("play_to") or PLAY_BOTH),
             cache_key=str(payload.get("cache_key") or ""),
+            # ⚠️⚠️ **首窗帧数必须透传**（2026-12-02 修）——
+            # 之前这个端点**没带**它 ⇒ 无论调用方传什么，
+            # 队列都用 SDK 默认的 25 帧 ⇒
+            #   * 探针 ``tools/probes/interp/m32_first_window_ab.py``
+            #     的「12 帧 vs 25 帧」A/B **一直是空跑**（两组完全一样）
+            #   * 「12 帧更差」（历史 commit cd62ff4）的结论**不成立**
+            # ⇒ 现在补上 ⇒ A/B 才测得到真东西。
+            first_window_frames=int(payload.get("first_window_frames", 0) or 0),
         )
     except ValueError as exc:
         # 目标语不可出声 ⇒ 400（调用方据此降级为仅字幕）
