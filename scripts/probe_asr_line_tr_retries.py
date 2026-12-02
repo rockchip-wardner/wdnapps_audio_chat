@@ -94,6 +94,13 @@ def main() -> int:
             skip.click()
             page.wait_for_timeout(1500)
 
+        # ⚠️⚠️ **先把「实时翻译」关掉** —— 这一步是为了让视频那些行**在归属
+        #    已经是「文件」之后**才开始被要译文 ⇒ 正好是「行级译文被扔错
+        #    地方」那个 bug 的触发条件。
+        _http(args.base, "POST", "/api/qwen3-asr/translate/settings",
+              {"enabled": False, "target_lang": "en"})
+        page.wait_for_timeout(1000)
+
         # 切到「含音轨的视频」页签 ⇒ 行级翻译
         page.click('#asr-source-tabs .asr-source-tab[data-source="video"]')
         page.wait_for_timeout(1200)
@@ -113,8 +120,7 @@ def main() -> int:
 
         # ⚠️⚠️ **触发条件**：用户接着切到「音频文件」页签又跑了一次识别
         #    ⇒ 批次归属变成「文件」⇒ 再切回视频页签时，视频那些行**还没
-        #    译文**（视频页签这时才开始要）⇒ 要到的译文**归位**对不对，
-        #    就看这一轮了。
+        #    译文**（这时才开始要）⇒ 要到的译文**归位**对不对，就看这轮。
         page.click('#asr-source-tabs .asr-source-tab[data-source="file"]')
         page.wait_for_timeout(1200)
         page.fill("#asr-source", "/userdata/assets/uploads/asr_en.wav")
@@ -129,9 +135,23 @@ def main() -> int:
             if st in ("done", "完成", "出错"):
                 break
 
-        # 再切回视频页签 ⇒ 视频那些行这时才开始被要译文
+        # 再切回视频页签 ⇒ 这时**打开**实时翻译 ⇒ 视频那些行开始被要译文
+        #
+        # ⚠️ **用页面自己的开关**（不要刷新页面）—— 刷新会把视频那份轮次
+        #    冲掉（刷新恢复只带服务端**最后那一批** = 音频文件）⇒ 视频的
+        #    行就没了 ⇒ 量不到东西。
         page.click('#asr-source-tabs .asr-source-tab[data-source="video"]')
         page.wait_for_timeout(1500)
+        page.evaluate("""
+        () => {
+          const el = document.getElementById('asr-tr-enabled');
+          if (el && !el.checked) {
+            el.checked = true;
+            el.dispatchEvent(new Event('change'));
+          }
+        }
+        """)
+        page.wait_for_timeout(2000)
         # 识别完后再等一会儿 ⇒ 让「重试」有机会发生
         page.wait_for_timeout(25000)
 
