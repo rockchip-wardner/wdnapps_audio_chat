@@ -566,6 +566,22 @@ _FILE_SESSION_MIN_SEC = 40.0
 #: 等它（见 :meth:`_LiveAsrSession._rpc_call`）。
 _ASR_RPC_LOCK = threading.RLock()
 
+#: ``stop()`` 之后**等 worker 线程真的退出**的上限（秒）。
+#:
+#: ⚠️ **为什么要等**（2026-12-02）：「拖动进度条 → 重开识别」= 「停 →
+#: 立刻重开」⇒ 停完就返回的话，新的一轮会**堵在** :data:`_ASR_RPC_LOCK`
+#: 上（锁被还没退出的旧线程占着）⇒ 新的一轮迟迟产不出轮次 ⇒ 页面上的
+#: 状态一直亮着。
+#:
+#: ⇒ 有界地 join 一下 ⇒ 返回时旧的那一轮已经死了。
+#:
+#: ⚠️ 上限不能太大 —— ``stop()`` 是**同步**端点（见 ``api.py``）⇒ 它跑在
+#: FastAPI 的线程池里 ⇒ 等太久会拖慢别的请求。
+#:
+#: ⇒ 5 秒足够：**取消令牌**已经置位 ⇒ 旧线程最迟在**下一块音频**就退出
+#: （大文件解码一块 ≈ 1 s + 一次 RPC ≈ 1 s）。
+_STOP_JOIN_TIMEOUT_SEC = 5.0
+
 
 def _drain_translation() -> None:
     """丢掉排队待译的句子（识别停了 ⇒ 别在后台接着烧 NPU）。
@@ -1776,6 +1792,51 @@ class _FastCommittedSegmenter:
         return -1
 
 
+class _CancelToken:
+    """**一次识别**的取消令牌 —— **每个请求一份**。
+
+    ⚠️⚠️⚠️ **为什么不能是管理器上的一个布尔量**（2026-12-02 实测踩坑）：
+
+    「拖动进度条 → 重开识别」= 「**停掉旧的那一轮** + **立刻开新的一轮**」
+    —— 这两步是**连着**的（前端等「后端不忙了」就发下一次请求，而
+    :meth:`_AsrManager.stop` 会**立刻**把状态置成 stopped ⇒ 前端几乎马上
+    就把下一次请求发出去了）。
+
+    布尔量（``self._cancel``）的写法：
+
+    1. ``stop()`` → ``_cancel = True``；
+    2. 新的 ``transcribe_stream()`` → ``_cancel = False``（**重置**）；
+    3. 旧 worker 线程正好**不在 RPC 里**（在解码下一块 —— 大文件解码很慢，
+       这个窗口很宽）⇒ 它下一轮循环 ``if self._cancel: break`` 读到的是
+       **False** ⇒ **它不退出**；
+    4. 旧线程**继续跑**，还占着 :data:`_ASR_RPC_LOCK` ⇒ **新的一轮堵在
+       锁上**，一条轮次都产不出来；
+    5. ⇒ 状态永远停在「识别中」、没有新轮次 ⇒ 没有字幕、没有译文
+       （用户实测：「来回拖动进度条 ⇒ 状态一直亮着、视频不播、不翻译」）。
+
+    ⇒ 所以改成**每个请求一份**的令牌：新的请求发**新的**令牌 ⇒ 旧请求的
+    令牌仍然是「已取消」⇒ **旧线程一定会退出** ⇒ 锁会释放 ⇒ 新的一轮
+    能真的跑起来。
+
+    ⚠️ **令牌还要带「谁喊的停」**（``reason``）—— 它跟取消是**同一次
+    动作**的两面。理由跟取消标志一样**不能是全局的**：新的请求会把全局的
+    ``_stop_reason`` 清空 ⇒ 旧线程收尾时读到空串 ⇒ 回给前端的
+    ``reason`` 变成 ``"user"`` ⇒ 前端以为「用户喊停」⇒ **把画面也冻住**
+    （视频停住）—— 而那次停其实只是前端为了「重开识别」而停的。
+    """
+
+    __slots__ = ("cancelled", "reason")
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self.reason = ""
+
+    def cancel(self, reason: str = "user") -> None:
+        """请求取消（幂等）。"""
+        self.cancelled = True
+        self.reason = reason or "user"
+
+
 class _AsrManager:
     """流式 ASR 服务；单例（:func:`get_asr_service`）。"""
 
@@ -1844,8 +1905,14 @@ class _AsrManager:
         self._id_seq = 0
         #: 本次识别用的流式参数（透传给 SDK 的 respond）。
         self._options: Dict[str, Any] = {}
-        #: 用户点了「停止」→ 流式路径在下一块音频后收工。
-        self._cancel = False
+        #: **当前**这一次识别的取消令牌（见 :class:`_CancelToken`）。
+        #:
+        #: ⚠️ **必须是「每个请求一份」** —— 不能是管理器上的一个布尔量。
+        #: 理由见 :class:`_CancelToken` 的说明（一句话：布尔量会被**新的一轮
+        #: 重置成 False** ⇒ **旧的那轮被复活** ⇒ 状态永远「识别中」）。
+        self._cancel_token = _CancelToken()
+        #: **当前** worker 线程（``stop()`` 要等它真的退出）。
+        self._worker_thread: Optional[threading.Thread] = None
         #: **音轨在容器里的起点**（秒）。容器里音轨可能晚于画面起点，
         #: 前端要靠它把「播放头时间」换算成「音频时间」才能对齐字幕。
         #: 文件路径在**第一个块**解出来时就能知道（WAV 恒为 0）。
@@ -2200,15 +2267,23 @@ class _AsrManager:
             self._last_reported_language = ""
             self._last_result = None
             self._options = dict(options or {})
+            # ⚠️ **每一次识别一份令牌**（见 :class:`_CancelToken`）。
+            self._cancel_token = _CancelToken()
             self._set_state(self.STATE_RUNNING)
+            # ⚠️ **令牌在锁内取** —— 它就是「这一次识别」的那一份 ⇒
+            #    线程必须拿到**自己**那一份（见 :class:`_CancelToken`）。
+            token = self._cancel_token
 
         self._broadcast({"type": "state", "state": self.snapshot()})
-        threading.Thread(
+        worker = threading.Thread(
             target=self._run,
-            args=(rid, pcm, sample_rate, n_channels, sample_width),
+            args=(rid, pcm, sample_rate, n_channels, sample_width, token),
             name="qwen3-asr-run",
             daemon=True,
-        ).start()
+        )
+        with self._lock:
+            self._worker_thread = worker
+        worker.start()
         return rid
 
     def stop(self, reason: str = "user") -> None:
@@ -2232,19 +2307,37 @@ class _AsrManager:
 
         这个区别**必须由调用方说**，后端猜不出来 —— 两个动作在后端看
         起来一模一样（都是「停掉正在跑的识别」）。
+
+        ⚠️⚠️ **停完要等 worker 线程真的退出**（2026-12-02 加）——
+        「拖动进度条 → 重开识别」是「停 → 立刻重开」⇒ 如果停完就返回，
+        新的一轮会**堵在** :data:`_ASR_RPC_LOCK` 上（锁被还没退出的旧线程
+        占着）⇒ 新的一轮迟迟产不出轮次。
+        ⇒ 这里**有界地 join** 一下（最多 :data:`_STOP_JOIN_TIMEOUT_SEC`
+        秒）⇒ 返回时旧的那一轮**已经死了** ⇒ 新的一轮能立刻开跑。
         """
         with self._lock:
             if self._state != self.STATE_RUNNING:
                 return
-            self._cancel = True
+            # ⚠️ **取消「当前」这一次识别的令牌** —— 不是全局的布尔量。
+            #    （见 :class:`_CancelToken` 的说明。）
+            token = self._cancel_token
+            token.cancel(reason)
             session = self._session
             self._stop_reason = reason or "user"
             self._set_state(self.STATE_STOPPED)
+            worker = self._worker_thread
         if session is not None:
             try:
                 session.stop()
             except Exception as e:  # noqa: BLE001 — cancel is best-effort
                 _LOG.debug("session.stop() failed (best-effort): %s", e)
+        # ⚠️ **等 worker 真的退出**（有界）—— 不然新一轮会堵在 RPC 锁上。
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=_STOP_JOIN_TIMEOUT_SEC)
+            if worker.is_alive():
+                _LOG.warning(
+                    "asr: stop 后 worker 线程还没退出（等 %.1f s），"
+                    "新一轮可能要等它让出 RPC 锁", _STOP_JOIN_TIMEOUT_SEC)
         # 识别停了 ⇒ 别在后台接着烧 NPU（丢掉排队待译的句子）
         _drain_translation()
         self._broadcast({"type": "state", "state": self.snapshot()})
@@ -2252,7 +2345,7 @@ class _AsrManager:
     def _stopped(self, rid: int, *, text: str = "", language: str = "",
                  model_id: str = "", audio_sec: float = 0.0,
                  segments: int = 0, epochs: int = 1, epoch_errors: int = 0,
-                 elapsed_sec: float = 0.0) -> None:
+                 elapsed_sec: float = 0.0, reason: str = "") -> None:
         """用户喊停 → 状态 ``stopped``，**已识别的内容保留**。
 
         ⚠️ 不能复用 :meth:`_fail` —— 那是「识别崩了」的语义（徽标
@@ -2291,7 +2384,13 @@ class _AsrManager:
             "elapsed_sec": round(elapsed_sec, 3),
             "audio_sec": audio_sec,
             # 「谁喊的停」—— 前端据此决定要不要把画面也停住。
-            "reason": self._stop_reason or "user",
+            #
+            # ⚠️ **用「这一次识别」的令牌上的 reason**（``reason`` 形参）
+            # —— 不能用全局的 ``self._stop_reason``：新的请求会把它清空
+            # ⇒ 旧线程收尾时读到空串 ⇒ 回给前端的是 ``"user"`` ⇒ 前端
+            # 以为「用户喊停」⇒ **把画面冻住**（那次停其实只是前端为了
+            # 「重开识别」而停的 ⇒ 画面该继续播）。见 :class:`_CancelToken`。
+            "reason": reason or self._stop_reason or "user",
             "sentence_tail": self._sent_tail_text(),
         }
         if pending:
@@ -2792,7 +2891,9 @@ class _AsrManager:
         ``last_result``、**不改**状态、**不广播**（否则会把「清空」撤销）。
         """
         with self._lock:
-            self._cancel = True
+            # ⚠️ **取消「当前」这一次识别的令牌**（不是全局布尔量 ——
+            #    见 :class:`_CancelToken`）。
+            self._cancel_token.cancel("user")
             self._drop_frames = True   # 之后迟到的轮次帧一律丢掉
             # ⚠️⚠️ **只有在跑的时候才去停 worker**（2026-11-28 加）——
             #    ``session.stop()`` 在 wdndds 那边是「往 side topic **重发 5
@@ -2982,7 +3083,22 @@ class _AsrManager:
             # 板载 agent 的转写结果不一致）—— 详见本模块顶部那段说明。
             # 调用方**显式传了**仍然优先。
             self._options = dict(options or {})
-            self._cancel = False
+            # ⚠️⚠️ **新的请求 ⇒ 新的取消令牌**（2026-12-02 修）——
+            #
+            # 原来这里是 ``self._cancel = False``（**全局**布尔量）⇒
+            # 「拖动进度条 → 停掉旧的那轮 → 立刻开新的一轮」时，**旧的
+            # 那一轮被复活**：它的 worker 线程正好不在 RPC 里（在大文件
+            # 解码 ⇒ 窗口很宽）⇒ 读到 ``_cancel == False`` ⇒ **它不退出**
+            # ⇒ 它继续占着 :data:`_ASR_RPC_LOCK` ⇒ **新的一轮堵在锁上**、
+            # 一条轮次都产不出来 ⇒ 状态永远「识别中」、没有字幕、没有译文。
+            #
+            # ⇒ 现在**每个请求一份令牌** ⇒ 新请求发新令牌 ⇒ 旧请求的令牌
+            # 仍然是「已取消」⇒ 旧线程一定会退出。
+            #
+            # ⚠️ 同理 ``_stop_reason`` 也不能是全局的（新的请求会清空它
+            # ⇒ 旧线程收尾时回给前端的 ``reason`` 变成 ``"user"`` ⇒
+            # 前端把画面也冻住）⇒ 改由**令牌**带着（见 :class:`_CancelToken`）。
+            self._cancel_token = _CancelToken()
             self._stop_reason = ""
             self._drop_frames = False  # 新的一批 → 轮次帧照收
             self._audio_origin_sec = 0.0
@@ -3077,33 +3193,51 @@ class _AsrManager:
             # 新的一次识别 ⇒ 句序号归零（同一批里唯一 ⇒ 跨段递增）
             with self._lock:
                 self._tr_sent_seq = 0
+            # ⚠️ **令牌在锁内取** —— 它就是「这一次识别」的那一份 ⇒
+            #    线程必须拿到**自己**那一份（见 :class:`_CancelToken`）。
+            token = self._cancel_token
 
         self._broadcast({"type": "state", "state": self.snapshot()})
-        threading.Thread(
+        # ⚠️ **令牌跟着线程走** —— 线程只认**自己**那一份 ⇒ 新的请求不会
+        #    把旧的请求「复活」（见 :class:`_CancelToken`）。
+        worker = threading.Thread(
             target=self._run_stream,
-            args=(rid, chunk_factory, start_sec),
+            args=(rid, chunk_factory, start_sec, token),
             name="qwen3-asr-stream",
             daemon=True,
-        ).start()
+        )
+        with self._lock:
+            self._worker_thread = worker
+        worker.start()
         return rid
 
     def _run_stream(self, rid: int, chunk_factory,
-                    start_sec: float = 0.0) -> None:
+                    start_sec: float = 0.0,
+                    token: Optional[_CancelToken] = None) -> None:
         """worker 线程：流式解码 → 增量会话 → 逐轮 delta → 收尾。
 
         收尾统一在 :meth:`_run_stream_inner` 的 ``finally`` 里做 ——
         这次识别结束 ⇒ **翻译上下文作废**（迟到的 delta 不该再被切句）。
         """
         try:
-            self._run_stream_inner(rid, chunk_factory, start_sec)
+            self._run_stream_inner(rid, chunk_factory, start_sec, token)
         finally:
             with self._lock:
                 if self._tr_ctx and self._tr_ctx.get("rid") == rid:
                     self._tr_ctx = None
+                # ⚠️ **这一轮结束了** ⇒ 别让后来的 ``stop()`` 去 join 一个
+                #    已经退出的线程（也无害，但别留着旧引用）。
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
 
     def _run_stream_inner(self, rid: int, chunk_factory,
-                          start_sec: float = 0.0) -> None:
+                          start_sec: float = 0.0,
+                          token: Optional[_CancelToken] = None) -> None:
         """真正跑一次流式识别（见 :meth:`_run_stream`）。"""
+        # ⚠️ **令牌兜底** —— 没有传就用「当前」那一份（老调用方兼容）。
+        if token is None:
+            with self._lock:
+                token = self._cancel_token
         # ⚠️ **停滞计数器必须在新请求开始时清零**。
         #
         # 它平时只在 :meth:`_stream_main` 的 ``_rotate_epoch()`` 里重置 ——
@@ -3152,16 +3286,19 @@ class _AsrManager:
             with _ASR_RPC_LOCK:
                 result = asyncio.run(
                     self._stream_main(rid, session, chunk_factory,
-                                      start_sec))
+                                      start_sec, token))
         except Exception as e:  # noqa: BLE001
             if self._superseded(rid):
                 # 已被「清空」作废 → 什么都不做（别把「清空」撤销）。
                 return
-            if self._cancel:
+            if token.cancelled:
                 # 用户喊停 → 不是失败（取消会把在飞的 RPC 打断成
                 # 「generation stopped」）。走 stopped 路径，保留已识别的。
+                #
+                # ⚠️ **reason 跟着令牌走** ⇒ 前端能分清「用户喊停」与
+                #    「前端为了重开识别而停」（后者画面**不该**冻住）。
                 self._stopped(rid, text=self._partial_text(),
-                              model_id=model_id,
+                              model_id=model_id, reason=token.reason,
                               elapsed_sec=time.perf_counter() - t0)
                 return
             self._fail(rid, "识别失败: {}".format(e))
@@ -3184,6 +3321,7 @@ class _AsrManager:
                 epochs=int(result.get("epochs") or 1),
                 epoch_errors=int(result.get("epoch_errors") or 0),
                 elapsed_sec=elapsed,
+                reason=token.reason,
             )
             return
 
@@ -3245,8 +3383,13 @@ class _AsrManager:
         self._broadcast({"type": "state", "state": self.snapshot()})
 
     async def _stream_main(self, rid: int, session, chunk_factory,
-                           start_sec: float = 0.0) -> dict:
+                           start_sec: float = 0.0,
+                           token: Optional[_CancelToken] = None) -> dict:
         """增量会话的主体（在一个事件循环里跑完整个文件）。
+
+        ⚠️ ``token`` —— **这一次识别自己的取消令牌**（见
+        :class:`_CancelToken`）。线程只认**自己**那一份 ⇒ 新的请求不会
+        把旧的请求「复活」。
 
         ⚠️ **源格式透传，不在主进程侧重采样**
         ----------------------------------
@@ -3315,6 +3458,31 @@ class _AsrManager:
             min_history_sec=_PAUSE_MIN_HISTORY_SEC,
         )
 
+        # ⚠️ **令牌兜底**（老调用方没传）—— 用「当前」那一份。
+        if token is None:
+            with self._lock:
+                token = self._cancel_token
+
+        def _on_delta_for_this_request(raw: str) -> None:
+            """**这一次识别**的 delta 回调。
+
+            ⚠️⚠️ **为什么不能直接用 ``self._on_delta``**（2026-12-02 修）：
+
+            ``_on_delta`` 是**管理器上的共享方法** ⇒ 它不知道「这条轮次是
+            哪一次识别产的」⇒ **被顶替的那一次的轮次会混进新的一轮的
+            时间轴**（拖动后重开识别时，页面上的字幕会出现**旧位置**的
+            文字 + **旧时间戳** ⇒ 字幕跟播放头对不上）。
+
+            ⇒ 这里**按请求**过滤：令牌已取消（这次被停了）或已经被新一轮
+            顶替（``_current_request_id`` 变了）⇒ 它的轮次**一律丢掉**。
+            """
+            if token.cancelled:
+                return
+            with self._lock:
+                if self._current_request_id != rid:
+                    return
+            self._on_delta(raw)
+
         async def _submit(pcm: bytes, *, final: bool) -> str:
             """把一块**源格式** PCM 喂进增量会话。"""
             attachment = AudioAttachment(pcm, mime_type="audio/pcm")
@@ -3327,7 +3495,7 @@ class _AsrManager:
                 sample_rate=src_rate,
                 n_channels=src_channels,
                 sample_width=src_width,
-                on_delta=self._on_delta,
+                on_delta=_on_delta_for_this_request,
                 **options,
             )
 
@@ -3388,7 +3556,7 @@ class _AsrManager:
             失败时**不抛**（除非判定 worker 整体坏了）—— 调用方继续下一段。
             """
             nonlocal epoch_count, epoch_errors, consecutive_errors, last_error
-            if self._cancel:
+            if token.cancelled:
                 # 用户喊停 → 不再向**已停的**会话提交收尾调用（那必然抛
                 # 「generation stopped」）。不计入 epoch_errors：这不是
                 # worker 的错。
@@ -3398,7 +3566,7 @@ class _AsrManager:
             try:
                 _absorb(await _submit(tail, final=True))
             except Exception as e:  # noqa: BLE001 — 单段失败不毁全场
-                if self._cancel:
+                if token.cancelled:
                     # 收尾正好撞上用户喊停 → 同上，不算 epoch 错误。
                     return False
                 epoch_errors += 1
@@ -3522,7 +3690,16 @@ class _AsrManager:
                 lb_dur)
 
         for chunk in chunk_factory():
-            if self._cancel:
+            # ⚠️⚠️ **这一行是整个卡死的根**（2026-12-02 修）——
+            #
+            # 原来读的是**全局**的 ``self._cancel`` ⇒ 「停掉旧的那轮 →
+            # 立刻开新的一轮」时，新的请求把它**重置成 False** ⇒ 这里读到
+            # False ⇒ **旧线程不退出** ⇒ 它继续占着 :data:`_ASR_RPC_LOCK`
+            # ⇒ **新的一轮堵在锁上、一条轮次都产不出来** ⇒ 状态永远
+            # 「识别中」、没有字幕、没有译文。
+            #
+            # ⇒ 现在读**自己那一份令牌** ⇒ 旧线程一定会在下一块退出。
+            if token.cancelled:
                 cancelled = True
                 break
             if feed is None:
@@ -3586,7 +3763,11 @@ class _AsrManager:
                     # ⚠️ 用户喊停 → 在飞的那次 RPC 被 session.stop() 打断
                     # （「generation stopped」）。这是**预期内**的收尾，
                     # 不是识别失败 → 跳出循环，把已识别的部分交回去。
-                    if not self._cancel:
+                    #
+                    # ⚠️ **读自己那一份令牌**（不是全局布尔量）—— 否则
+                    #    「停 → 立刻重开」会把这次取消**抹掉** ⇒ 这里抛出去
+                    #    ⇒ 这一轮被当成「识别失败」（徽标变「出错」）。
+                    if not token.cancelled:
                         raise
                     cancelled = True
                     break
@@ -4027,8 +4208,12 @@ class _AsrManager:
         sample_rate: int,
         n_channels: int,
         sample_width: int,
+        token: Optional[_CancelToken] = None,
     ) -> None:
         """worker 线程：拿 session → RPC → 收 delta → 收最终文本。"""
+        if token is None:
+            with self._lock:
+                token = self._cancel_token
         try:
             model_id, session = self._select_session()
         except RuntimeError as e:
@@ -4039,8 +4224,16 @@ class _AsrManager:
             return
 
         from wdnai import AudioAttachment
-
         attachment = AudioAttachment(pcm, mime_type="audio/pcm")
+
+        def _on_delta_for_this_request(raw: str) -> None:
+            """这一次的 delta 回调（被顶替 / 已取消 ⇒ 丢掉）。"""
+            if token.cancelled:
+                return
+            with self._lock:
+                if self._current_request_id != rid:
+                    return
+            self._on_delta(raw)
 
         async def _call():
             return await session.respond(
@@ -4048,7 +4241,7 @@ class _AsrManager:
                 sample_rate=sample_rate,
                 n_channels=n_channels,
                 sample_width=sample_width,
-                on_delta=self._on_delta,
+                on_delta=_on_delta_for_this_request,
                 **self._options,
             )
 
@@ -4059,6 +4252,16 @@ class _AsrManager:
             with _ASR_RPC_LOCK:
                 result = asyncio.run(_call())
         except Exception as e:  # noqa: BLE001
+            # ⚠️ **取消不是失败**（见 :meth:`stop` 的说明）—— 取消会让在飞
+            #    的 RPC 抛「generation stopped」⇒ 走 stopped 路径（已识别的
+            #    文本留下、徽标显示「已停止」），**不是**「出错」。
+            if self._superseded(rid):
+                return
+            if token.cancelled:
+                self._stopped(rid, text=self._partial_text(),
+                              model_id=self._model_id, reason=token.reason,
+                              elapsed_sec=time.perf_counter() - t0)
+                return
             self._fail(rid, "识别失败: {}".format(e))
             return
         elapsed = time.perf_counter() - t0
@@ -4099,6 +4302,11 @@ class _AsrManager:
             done_frame["sentences"] = pending
         self._broadcast(done_frame)
         self._broadcast({"type": "state", "state": self.snapshot()})
+        # ⚠️ **这一轮结束了** ⇒ 别让后来的 ``stop()`` 去 join 一个已经
+        #    退出的线程（也无害，但别留着旧引用）。
+        with self._lock:
+            if self._worker_thread is threading.current_thread():
+                self._worker_thread = None
 
     def _fail(self, rid: int, detail: str) -> None:
         _LOG.warning("asr request %s failed: %s", rid, detail)

@@ -83,6 +83,17 @@
   const PH_HEARTBEAT_MS = 2000;
 
   /**
+   * **问后端「忙不忙」的单次请求超时**（毫秒）—— 见 ``_waitIdle``。
+   *
+   * ⚠️ **必须有它**：``_waitIdle`` 是**递归轮询**（每 200 ms 一次）⇒
+   * 任何一次 fetch 卡住都会让整个 Promise **永远不 resolve** ⇒
+   * ``_followSeek`` 永远停在 ``await`` 那一行 ⇒ ``_seekBusy`` 永远是
+   * true ⇒ 后面每一次拖动都只会被**记下来**、永远不会真的重开识别
+   * ⇒ 页面看着像「拖了没反应」。
+   */
+  const _WAIT_IDLE_FETCH_TIMEOUT_MS = 3000;
+
+  /**
    * **服务端队列的「软上限」** —— 队列深到这个数就**先别再塞**。
    *
    * ⚠️ **为什么需要**：客户端的速率**只是上限**，不是承诺 —— 服务端这台
@@ -1822,12 +1833,21 @@ const Qwen3Asr = {
       //
       // 踩过的坑：没带 reason 时，stopped 帧一律冻画面 → 拖一下进度条
       // 视频就停了（用户报「拖动进度条后视频和字幕都暂停了」）。
-      if (this.snapshot && this.snapshot.busy) {
-        await fetch(API_PREFIX + "/qwen3-asr/stop?reason=internal",
-                    { method: "POST" })
-          .catch(() => {});
-        await this._waitIdle(20000);
-      }
+      //
+      // ⚠️⚠️ **无条件发这个 stop**（2026-12-02 修）——
+      //
+      // 原来这里判的是 ``this.snapshot.busy``（**前端这份快照**）⇒
+      // ① 快照说「不忙」但后端其实还在跑 ⇒ **跳过了 stop** ⇒ 下一行那个
+      //    ``/transcribe`` 直接撞 409（「上一条识别还在进行中」）⇒ 拖动
+      //    后的重开识别**失败**（提示「识别拖到的位置失败」）；
+      // ② 快照是 WS 推的 ⇒ 可能**过期**（见 ``_waitIdle`` 的说明）。
+      //
+      // ⇒ 现在**一律先发 stop** —— 后端那边 ``stop()`` 在「没在跑」时是
+      //    **立刻返回**的（不花时间、不做副作用）⇒ 发了没坏处，不发会出事。
+      await fetch(API_PREFIX + "/qwen3-asr/stop?reason=internal",
+                  { method: "POST" })
+        .catch(() => {});
+      await this._waitIdle(20000);
       // ② 从拖动点往前 8 秒重新开始（容器时间 = 播放头时间）
       const video = document.getElementById("asr-video");
       const containerSec = Math.max(
@@ -1850,9 +1870,22 @@ const Qwen3Asr = {
       // ⚠️ **配音导出**走的是**句级**（后端切句 ⇒ 离线 ⇒ 不用赶时间）
       //    ⇒ 那边每句都是完整的话 ⇒ 译文最准。
       if (this._trMode === "line") fd.append("translate_mode", "line");
-      const r = await fetch(API_PREFIX + "/qwen3-asr/transcribe", {
+      // ⚠️ **409 要重试一次**（2026-12-02 加）——
+      //
+      // 409 = 「上一条识别还在进行中」⇒ 说明**停还没生效**（后端那条线程
+      // 正在收尾）⇒ 等一下再发一次就成。
+      // ⇒ 之前这里是**直接抛错** ⇒ 拖动后的重开识别**彻底失败** ⇒
+      //   页面上的字幕永远停在拖动前 ⇒ 用户看着像「卡死了」。
+      let r = await fetch(API_PREFIX + "/qwen3-asr/transcribe", {
         method: "POST", body: fd,
       });
+      if (r.status === 409) {
+        await new Promise((res) => setTimeout(res, 1200));
+        await this._waitIdle(5000);
+        r = await fetch(API_PREFIX + "/qwen3-asr/transcribe", {
+          method: "POST", body: fd,
+        });
+      }
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
         throw new Error(d.detail || ("HTTP " + r.status));
@@ -1883,12 +1916,53 @@ const Qwen3Asr = {
 
   /** 等服务端**不再忙**（识别线程收尾）。 */
   _waitIdle(timeoutMs) {
+    // ⚠️⚠️ **必须问后端，别只看前端这份快照**（2026-12-02 修）——
+    //
+    // 前端这份 ``this.snapshot`` 是** WS 推过来的**，而 WS 的订阅队列
+    // **满了会丢最旧的帧**（见 ``service.py::_broadcast``）⇒ 那一帧
+    // ``state``（busy=false）**可能正好被丢掉** ⇒ 前端就一直以为
+    // 「后端还忙」⇒ **白等满 20 秒** ⇒ 后面那次 ``/transcribe`` 还会
+    // 撞 409（「上一条识别还在进行中」）⇒ 拖动后的重开识别**直接失败**。
+    //
+    // ⇒ 直接问后端（``GET /api/qwen3-asr/``）⇒ 拿**权威值**。
+    // ⚠️ 顺带也解决「后端已经停了、但前端没收到帧」的其它情况。
     const t0 = Date.now();
     return new Promise((resolve) => {
-      const tick = () => {
-        if (!this.snapshot || !this.snapshot.busy) { resolve(true); return; }
+      const tick = async () => {
         if (Date.now() - t0 > timeoutMs) { resolve(false); return; }
-        setTimeout(tick, 150);
+        let busy = null;
+        try {
+          // ⚠️ **必须有超时** —— 不设的话，这一次 fetch 卡住 ⇒
+          //    ``setTimeout(tick, 200)`` 永远不会再排 ⇒ **这个 Promise
+          //    永远不 resolve** ⇒ ``_followSeek`` 永远等在
+          //    ``await this._waitIdle(...)`` 那一行 ⇒ ``_seekBusy``
+          //    **永远是 true** ⇒ 后面每一次拖动都只会被记进
+          //    ``_seekPending``、**永远不会真的重开识别** ⇒
+          //    页面看着像「拖了没反应」。
+          const ctl = (typeof AbortController !== "undefined")
+            ? new AbortController() : null;
+          const timer = ctl
+            ? setTimeout(() => { try { ctl.abort(); } catch (e) {} },
+                        _WAIT_IDLE_FETCH_TIMEOUT_MS)
+            : null;
+          let r;
+          try {
+            r = await fetch(API_PREFIX + "/qwen3-asr/",
+                            ctl ? { signal: ctl.signal } : undefined);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+          if (r.ok) {
+            const d = await r.json();
+            busy = !!d.busy;
+          }
+        } catch (e) { /* noop —— 问不到就退回下面那份快照 */ }
+        // ⚠️ **问不到后端**（网络抖 / 端点异常）⇒ 退回前端这份快照。
+        if (busy === null) {
+          busy = !!(this.snapshot && this.snapshot.busy);
+        }
+        if (!busy) { resolve(true); return; }
+        setTimeout(tick, 200);
       };
       tick();
     });
