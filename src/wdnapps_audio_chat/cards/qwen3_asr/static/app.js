@@ -556,6 +556,47 @@ const Qwen3Asr = {
   },
 
   /**
+   * **行级**译文是**哪一份**要来的（按行序号 ``seq`` 找）。
+   *
+   * ⚠️⚠️ **行序号是每份各自编的**（``_trLineSeq`` 在各份里各自计数）⇒
+   *    别的来源的**同名 seq 不是同一行** ⇒ 译文**必须**回到「要它的那份」
+   *    ⇒ 找不到就退回复核（``_owner()``）。
+   *
+   * ⚠️ **为什么不能按「当前批次归属」路由**（2026-12-02 实测踩坑）：
+   *    句序号在**各份里会重复**（每份都从 0 数）⇒ 按归属路由会把这一行
+   *    的译文**扔进别的来源** ⇒ 那一行**永远等不到译文** ⇒ 前端按
+   *    「还没翻过」**一直重试** ⇒ 服务端每次都翻成功、前端每次都扔掉
+   *    ⇒ **纯烧翻译算力**（实测 50+ 次/分钟，且视频字幕一直缺译文）。
+   *
+   * @returns {string} 归属来源；找不到返回空串（调用方自己兜底）。
+   */
+  _trOwnerBySeq(seq) {
+    if (seq === null || seq === undefined) return "";
+    for (const k of Object.keys(this._srcStates)) {
+      const b = this._srcStates[k];
+      if (b.trLineIdBySeq.has(seq)) return k;
+    }
+    return "";
+  },
+
+  /**
+   * **句子级**译文是**哪一份**的（按流 id 判）。
+   *
+   * ⚠️ **实时会话（麦克风）的流 id 以 ``live-`` 开头**（后端
+   *    ``service.py``：``live-<uuid>``），文件 / 视频批次的是
+   *    ``file-<请求号>#<段号>`` ⇒ 靠前缀就能分清。
+   *    ⚠️ **不能只比「当前实时会话的流 id」** —— 麦克风会话**结束**后
+   *    ``_live.streamId`` 被清空 ⇒ 那批迟到的译文就会被当成文件批次的
+   *    ⇒ 落错份。
+   */
+  _trOwnerByStream(streamId) {
+    const sid = String(streamId || "");
+    if (sid.startsWith("live-")) return "browser";
+    if (this._live.streamId && sid === this._live.streamId) return "browser";
+    return this._owner();
+  },
+
+  /**
    * 把**三个来源**那三份状态**全清掉**（「清空」按钮用）。
    *
    * ⚠️ 「清空」= 把页面上的结果**全清掉**（2026-11-27 用户定的口径）⇒
@@ -7352,16 +7393,6 @@ const Qwen3Asr = {
         //    状态行还写着「已译 N 句」（跟旁边的「已清空」自相矛盾）。
         //    ⇒ 同一个开关（``_ignoreRounds``：清空 ⇒ true，新一轮 ⇒ false）。
         if (this._ignoreRounds) break;
-        // ⚠️⚠️ **这条译文归哪一份**（2026-12-02）—— 三个来源的「实时结果」
-        //    **各存各的** ⇒ 这条译文属于**哪一批识别**就进哪一份：
-        //      * 实时会话（麦克风）⇒ 浏览器麦克风那份；
-        //      * 文件 / 视频批次 ⇒ 那一批的来源那份（``_owner()``）。
-        //    ⇒ 用户在识别途中切了页签，译文也**不会**跑错地方。
-        const own = (msg.stream_id && this._live.streamId
-          && msg.stream_id === this._live.streamId)
-          ? "browser"
-          : this._owner();
-        const bag = this._bag(own);
         const it = {
           index: Number(msg.index) || 0,
           source: msg.source || "",
@@ -7380,6 +7411,22 @@ const Qwen3Asr = {
           seq: (msg.seq === undefined || msg.seq === null)
             ? null : Number(msg.seq),
         };
+        // ⚠️⚠️ **这条译文归哪一份**（2026-12-02）—— 三个来源的「实时结果」
+        //    **各存各的** ⇒ 译文必须回到**要它的那一份**：
+        //
+        //    * **行级**（带 ``seq``）⇒ **前端自己**发起的请求 ⇒ 行序号是
+        //      **每份各自编**的（``_trLineSeq`` 在各份里各自计数）⇒ 别的
+        //      来源的**同名 seq 不是同一行** ⇒ 必须按 **seq 找回**要它的
+        //      那一份（见 :meth:`_trOwnerBySeq`）。
+        //      ⚠️⚠️ **按「当前批次归属」路由会把这行译文扔掉**（那一行
+        //      永远等不到译文 ⇒ 前端**一直重试** ⇒ 白烧翻译算力，
+        //      实测 50+ 次/分钟）。
+        //    * **句子级**（服务端自己送去翻的）⇒ 那一批的来源（``_owner()``）；
+        //      实时会话（麦克风）⇒ 浏览器麦克风那份。
+        const own = (it.seq !== null)
+          ? (this._trOwnerBySeq(it.seq) || this._owner())
+          : this._trOwnerByStream(msg.stream_id);
+        const bag = this._bag(own);
         // ⚠️ **行级** ⇒ 译文挂到**那一行**上（一一对应）。
         //
         // ⚠️ 按**槽位号**对（``epoch:行号``），不按行 id —— 行 id 里含文本

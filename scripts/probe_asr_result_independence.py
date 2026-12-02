@@ -382,6 +382,93 @@ def main() -> int:
               and route["afterMic"]["videoTr"] == 1,
               str(route["afterMic"]))
 
+        # ---------------------------------------------------------------- #
+        # 行级译文（视频字幕逐行）必须回到**要它的那一份** ——
+        # 句序号是**每份自己编**的（见 `_trLineSeq`）⇒ 别的来源的同名 seq
+        # 不是同一行 ⇒ 译文**不能**按「当前批次归属」路由。
+        section("K. 行级译文的归位（视频字幕逐行）")
+        captured: list = []
+
+        def _grab(route_obj):
+            try:
+                body = route_obj.request.post_data_json or {}
+            except Exception:  # noqa: BLE001
+                body = {}
+            captured.append(body)
+            route_obj.fulfill(status=200,
+                              content_type="application/json",
+                              body='{"ok": true, "queue_depth": 0}')
+
+        page.route("**/api/qwen3-asr/translate/line", _grab)
+        line_case = page.evaluate("""
+        () => {
+          const A = window.Qwen3Asr;
+          A._clearAllSrcStates();
+          // ⚠️ 这一段只验「归位」，与翻译模型在不在跑无关 ⇒ 直接置位
+          //    （省得等模型加载，页面刚打开时它还没 ready）。
+          A._tr.enabled = true;
+          A._tr.modelReady = true;
+          A._trReqGateAt = 0;          // 限速闸门（全局）—— 清掉好让这一轮能发出去
+          // ① 音频文件那一批
+          A._source = "file";
+          A._roundsSource = "file";
+          A._onFrame({type: "round", round: 1, committed: "file-1",
+                      unfixed: "", language: "English"});
+          // ② 含音轨的视频那一批（行级翻译 ⇒ 前端逐行来要）
+          A._source = "video";
+          A._roundsSource = "video";
+          A._onFrame({type: "round", round: 1, committed: "video-1",
+                      unfixed: "", language: "Chinese",
+                      chunk_start_sec: 0, chunk_end_sec: 1});
+          // ③ 用户切回文件页签又跑了个音频文件 ⇒ 批次归属变成 file
+          A._source = "file";
+          A._roundsSource = "file";
+          // ④ 用户又切回视频页签 ⇒ 这一份是「行级」⇒ 前端会要行译文
+          A._switchSource("video");
+          const mode = A._trMode;
+          const owner = A._owner();
+          // ⑤ 前端去要这一行的译文（真发 HTTP；被 page.route 拦下）
+          A._trRequestLines(false);
+          return {mode: mode, owner: owner,
+                  videoReq: A._srcStates.video.trLineReq.size,
+                  fileReq: A._srcStates.file.trLineReq.size};
+        }
+        """)
+        print(f"    前端状态: {line_case}")
+        check("K1 视频页签的翻译单位是「行级」",
+              line_case["mode"] == "line", str(line_case))
+        check("K2 行级请求记在**视频**那份上",
+              line_case["videoReq"] > 0 and line_case["fileReq"] == 0,
+              str(line_case))
+        seq = captured[0].get("seq") if captured else None
+        print(f"    抓到前端发出的请求: {captured[0] if captured else None}")
+        check("K3 前端确实发出了行级翻译请求", bool(captured), "没抓到")
+        check("K4 请求带上了行序号 seq", seq is not None, f"seq={seq}")
+
+        # ⑥ 服务端把译文推回来（同一个 seq）
+        attach = page.evaluate("""
+        (seq) => {
+          const A = window.Qwen3Asr;
+          A._onFrame({type: "translation", stream_id: "file-99#0", index: 999,
+                      source: "video-1", text: "译好的字幕行", status: "done",
+                      seq: seq});
+          const b = A._srcStates.video;
+          return {
+            videoTr: b.trLineTr.size,
+            videoItems: b.trItems.length,
+            fileTr: A._srcStates.file.trLineTr.size,
+            fileItems: A._srcStates.file.trItems.length,
+          };
+        }
+        """, seq)
+        print(f"    译文回来之后: {attach}")
+        check("K5 行级译文回到**视频**那份（挂到那一行上）",
+              attach["videoTr"] > 0, str(attach))
+        check("K6 行级译文**没有**跑进音频文件那份",
+              attach["fileItems"] == 0 and attach["fileTr"] == 0,
+              str(attach))
+        page.unroute("**/api/qwen3-asr/translate/line")
+
         if args.keep_open:
             print("\n（--keep-open：浏览器留着，按 Ctrl+C 结束）")
             try:
