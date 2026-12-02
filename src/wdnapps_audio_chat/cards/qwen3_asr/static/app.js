@@ -437,6 +437,54 @@
   }
 
 /**
+ * 一个来源的「实时结果」状态 —— **每个来源各一份**。
+ *
+ * ⚠️⚠️ **为什么要按来源分开存**（2026-12-02 用户要求：「音频文件 / 含音轨的
+ *    视频 / 浏览器麦克风」三个页签的「实时结果」**相互独立显示**）——
+ *
+ * 原来这些状态是**全卡共用一份**的（``rounds`` / ``_sentences`` /
+ * ``_tr.items`` …）⇒ 三个来源**互相踩**：
+ *
+ *   * 跑完「音频文件」再跑「含音轨的视频」⇒ ``start()`` 里的
+ *     ``this.rounds = []`` 把**音频文件的结果整个抹掉** ⇒ 切回音频文件
+ *     页签，框是空的（用户以为「识别结果丢了」）；
+ *   * 跑视频时 ``_sentClear(["asr-sentences"])`` 把**音频文件的句子流**
+ *     也清了 ⇒ 同一批内容两处都丢；
+ *   * 麦克风那一轮 ``_tr.items = []`` 把**音频文件的译文**也清了。
+ *
+ * ⇒ 现在**每个来源一份**（见 ``_srcStates``）⇒ 跑谁只动谁那份 ⇒
+ *    切页签时看到的永远是**这个来源自己的**结果。
+ *
+ * ⚠️ **一句话流（sentences）只有「音频文件」来源有** —— 视频走「字幕同款
+ *    转写框」、麦克风走端点切句 ⇒ 那两份的 ``sentences`` 一直是空的。
+ */
+function _newSrcState() {
+  return {
+    // ---- 识别结果 ----
+    rounds: [],          // 识别轮次（逐轮明细 / 字幕时间轴的输入）
+    sentences: [],       // 句子流（已成句的原文）
+    sentTail: "",        // 「已确认但还没成句」的尾巴（服务端算好）
+    sentUnfixed: "",     // 最近一轮的「未确认尾巴」
+    // ---- 翻译 ----
+    trItems: [],         // 已收到的译文
+    trVer: 0,            // 译文版本号（缓存失效用）
+    trMode: "sentence",  // 翻译的单位：sentence（逐句）| line（逐行）
+    trLineSeq: 0,        // 行级：前端编的行序号
+    trLineReq: new Map(),      // 行级：槽位 → 已要过的文本 + 时刻
+    trLineIdBySeq: new Map(),  // 行级：行序号 → 槽位
+    trLineSlot: new Map(),     // 行级：槽位 → 当前请求
+    trLineTr: new Map(),       // 行级：槽位 → 译文
+    trSentSeq: 0,        // 句子级：请求序号
+    trSentReq: new Map(),      // 句子级：句序号 → 已要过的文本 + 时刻
+    trTimedCache: null,  // 「按时间挂译文」的缓存
+    trTimedVer: -1,
+    trPassVer: -1,       // 上次「整表刷译文」时的译文版本号
+    // ---- 视频专属 ----
+    audioOriginSec: 0,   // 音轨在容器里的起点（后端给）
+  };
+}
+
+/**
  * Qwen3-ASR 流式语音识别 —— 前端。
  *
  * 两种显示模式吃的是**同一份**数据（每轮的 committed / unfixed），
@@ -467,21 +515,147 @@
  *   round 帧的 committed 是**累计**的已确认文本，unfixed 是本轮未确认的尾巴。
  *   实时模式另有 gap（音频丢失）/ endpoint（一句话结束）/ live_done。
  */
+
 const Qwen3Asr = {
   ws: null,
   wsRetry: 0,
   wsTimer: null,
   snapshot: null,
-  rounds: [],
-  // 当前 rounds 是**哪一次识别**产生的（file / video / browser）。
+
+  /* ---------------- 各来源独立的「实时结果」状态 ----------------
+   * ⚠️ **每个来源一份**（2026-12-02）—— 见 `_newSrcState` 的说明：
+   *    跑一个来源**只动它自己那份** ⇒ 三个页签的「实时结果」互不干扰。
+   */
+  _srcStates: {
+    file: _newSrcState(),
+    video: _newSrcState(),
+    browser: _newSrcState(),
+  },
+
+  /**
+   * 取某个来源的状态袋（不传 = **当前来源**）。
+   *
+   * ⚠️ 页面里所有「这一批结果」的读写都走这里 ⇒ 换页签时**自动**跟着
+   *    换到新来源那一份（不用手工搬运 ⇒ 也就不会漏搬）。
+   */
+  _bag(kind) {
+    const k = kind || this._source || "file";
+    let b = this._srcStates[k];
+    if (!b) b = this._srcStates[k] = _newSrcState();
+    return b;
+  },
+
+  /**
+   * **正在跑的那批**识别属于哪个来源。
+   *
+   * ⚠️ WS 帧（轮次 / 句子 / 译文）必须按它归位 ⇒ 用户在识别途中切了页签
+   *    也不能让这批数据跑进另一个来源的份里。
+   */
+  _owner() {
+    return this._roundsSource || this._source || "file";
+  },
+
+  /**
+   * 把**三个来源**那三份状态**全清掉**（「清空」按钮用）。
+   *
+   * ⚠️ 「清空」= 把页面上的结果**全清掉**（2026-11-27 用户定的口径）⇒
+   *    三个来源的结果**都在页面上** ⇒ 得**逐份**清 ⇒ 只清当前来源的话，
+   *    另外两份会留着（用户以为没清干净）。
+   */
+  _clearAllSrcStates() {
+    for (const k of Object.keys(this._srcStates)) {
+      const b = this._srcStates[k];
+      b.rounds = [];
+      b.sentences = [];
+      b.sentTail = "";
+      b.sentUnfixed = "";
+      b.trItems = [];
+      b.trVer++;
+      b.trLineSeq = 0;
+      b.trLineReq.clear();
+      b.trLineIdBySeq.clear();
+      b.trLineSlot.clear();
+      b.trLineTr.clear();
+      b.trSentSeq = 0;
+      b.trSentReq.clear();
+      b.trTimedCache = null;
+      b.trTimedVer = -1;
+      b.trPassVer = -1;
+      b.audioOriginSec = 0;
+    }
+  },
+
+  // ---- 下面是「当前来源那一份」的读写口 ------------------------------
+  // ⚠️ 这些名字**保持不变** ⇒ 页面里几百处引用**不用改** ⇒ 行为却已经
+  //    按来源隔离了（换页签 ⇒ 读写自动落到新来源那一份）。
+
+  get rounds() { return this._bag().rounds; },
+  set rounds(v) { this._bag().rounds = v; },
+
+  get _sentences() { return this._bag().sentences; },
+  set _sentences(v) { this._bag().sentences = v; },
+
+  get _sentTail() { return this._bag().sentTail; },
+  set _sentTail(v) { this._bag().sentTail = v; },
+
+  get _sentUnfixed() { return this._bag().sentUnfixed; },
+  set _sentUnfixed(v) { this._bag().sentUnfixed = v; },
+
+  get _trItems() { return this._bag().trItems; },
+  set _trItems(v) { this._bag().trItems = v; },
+
+  get _trVer() { return this._bag().trVer; },
+  set _trVer(v) { this._bag().trVer = v; },
+
+  get _trMode() { return this._bag().trMode; },
+  set _trMode(v) { this._bag().trMode = v; },
+
+  get _trLineSeq() { return this._bag().trLineSeq; },
+  set _trLineSeq(v) { this._bag().trLineSeq = v; },
+
+  get _trLineReq() { return this._bag().trLineReq; },
+  set _trLineReq(v) { this._bag().trLineReq = v; },
+
+  get _trLineIdBySeq() { return this._bag().trLineIdBySeq; },
+  set _trLineIdBySeq(v) { this._bag().trLineIdBySeq = v; },
+
+  get _trLineSlot() { return this._bag().trLineSlot; },
+  set _trLineSlot(v) { this._bag().trLineSlot = v; },
+
+  get _trLineTr() { return this._bag().trLineTr; },
+  set _trLineTr(v) { this._bag().trLineTr = v; },
+
+  get _trSentSeq() { return this._bag().trSentSeq; },
+  set _trSentSeq(v) { this._bag().trSentSeq = v; },
+
+  get _trSentReq() { return this._bag().trSentReq; },
+  set _trSentReq(v) { this._bag().trSentReq = v; },
+
+  get _trTimedCache() { return this._bag().trTimedCache; },
+  set _trTimedCache(v) { this._bag().trTimedCache = v; },
+
+  get _trTimedVer() { return this._bag().trTimedVer; },
+  set _trTimedVer(v) { this._bag().trTimedVer = v; },
+
+  get _trPassVer() { return this._bag().trPassVer; },
+  set _trPassVer(v) { this._bag().trPassVer = v; },
+
+  get _audioOriginSec() { return this._bag().audioOriginSec; },
+  set _audioOriginSec(v) { this._bag().audioOriginSec = v; },
+
+  // **正在跑（或最近跑完）的那批识别**属于哪个来源（file / video）。
   //
-  // 为什么必须记：视频字幕是按播放头去 rounds 里取轮的，而 rounds 在
-  // 「切换来源」时**不会**自动清 —— 于是切到「含音轨的视频」后，字幕会
-  // 拿**上一来源**（比如「音频文件」）的轮次来渲染。实测：音频文件识别
-  // 完再切到视频，画面下方凭空多出一句「嗯哼。」—— 而那是音频文件
-  // 第 1 轮那个**会被回滚**的瞬时猜测，视频当时根本还没开始识别。
+  // ⚠️⚠️ **现在的用途：给 WS 帧「归位」**（2026-12-02）—— 三个来源的
+  //    结果**各存各的** ⇒ 轮次 / 句子 / 译文必须按它进**对的那一份** ⇒
+  //    用户在识别途中切了页签，这批数据也**不能**跑进别的来源的份里。
   //
-  // 有了这个标记，字幕只在「轮次确实来自视频这次识别」时才渲染。
+  // ⚠️ **它不再管「字幕画不画」** —— 那是按来源分份之后**自然成立**的
+  //    （视频页签上的轮次**就是**视频自己的那份）。
+  //
+  // ---- 历史（串台 bug 的根因，留着当背景） ----
+  // 原来它管的是「这批 rounds 是哪一次识别产生的」：视频字幕按播放头去
+  // rounds 里取轮，而 rounds 在「切换来源」时**不会**自动清 ⇒ 切到视频后，
+  // 字幕会拿**上一来源**（音频文件）的轮次来渲染（实测：凭空多出「嗯哼。」）。
   _roundsSource: "",
   // 轮次「代」计数器 —— 每次发起新识别 / 清空就 +1。
   // 用途：刷新恢复（``_restoreFromServer``）拉轮次的过程中，用户要是
@@ -505,7 +679,8 @@ const Qwen3Asr = {
   /* ---------------- 视频播放（含音轨的视频来源） ---------------- */
   _fileBlobUrl: "",        // 本机上传的 blob URL（要 revoke）
   _videoSrc: "",          // 当前 <video> 的 src（避免重复 load）
-  _audioOriginSec: 0,     // 音轨在容器里的起点（后端给）
+  // ⚠️ `_audioOriginSec`（音轨在容器里的起点）**按来源各存各的**
+  //    ⇒ 它的读写口在上面的 getter 区（`_bag().audioOriginSec`）。
 
   /* ---------------- 节奏字幕（YouTube 式） ---------------- */
   _subEpochCache: [],     // 每个 epoch 的行缓存（key = 该 epoch 的轮数）
@@ -538,7 +713,8 @@ const Qwen3Asr = {
   _trRows: [],            // 转写框的行元素（与时间轴同序）
   _trTl: null,            // 已同步的那份时间轴（对象同一性 → 该重排了）
   _trCur: -1,             // 当前行下标（按播放头）
-  _trPassVer: -1,         // 上次「整表刷译文」时的译文版本号（≠ ⇒ 该刷了）
+  // ⚠️ `_trPassVer`（整表刷译文的版本号）**按来源各存各的**
+  //    ⇒ 读写口在上面的 getter 区。
   _trFollow: true,        // 是否跟随播放头滚动（用户上翻时暂停跟随）
   _trAutoAt: 0,           // 上次自动滚动的时间戳（用来分辨「谁滚的」）
 
@@ -675,35 +851,32 @@ const Qwen3Asr = {
     modelId: "",         // 翻译模型的 model_id（后端定的，进度条要用）
   },
 
-  /* ---------------- 句子流状态（结果框按句排版） ---------------- */
-  /**
-   * 已成句的原文。
+  /* ---------------- 句子流状态（结果框按句排版） ----------------
+   * ⚠️⚠️ **这三个字段（句子 / 尾巴 / 未确认尾巴）**按来源各存各的**
+   *    ⇒ 读写口在上面的 getter 区（`_bag().sentences` 等）。
+   *    原来它们是**全卡共用一份** ⇒ 跑视频时会把音频文件的句子流清掉。
    *
+   * 「已成句的原文」〔`[{i: 句序号, t: 原文}]`〕——
    * ⚠️ **断句只有一份实现** —— 文件 / 视频路径的句子由**服务端**的
    * ``_SentenceSplitter`` 切，随 round 帧的 ``sentences`` 字段送来；
    * 麦克风路径由端点检测切。前端**不自己**断句 —— 自己断就是两份口径，
    * 迟早漂移。
-   */
-  _sentences: [],   // [{i: 句序号, t: 原文}]
-  /**
-   * 「已确认但还没成句」的尾巴（**服务端**算好送来，见
-   * ``service.py::_sent_tail_text``）。
    *
+   * 「已确认但还没成句」的尾巴（**服务端**算好送来，见
+   * ``service.py::_sent_tail_text``）——
    * ⚠️ **不让前端自己切** —— 服务端给的 ``committed`` 是**段内**累积文本
    * （换 epoch 就从头数）⇒ 前端拿偏移量去切，跨段就对不上。
+   *
+   * 「最近一轮的未确认尾巴」—— 重画句子流时要用。
    */
-  _sentTail: "",
-  /** 最近一轮的「未确认尾巴」—— 重画句子流时要用。 */
-  _sentUnfixed: "",
 
   /**
    * 译文列表的**版本号** —— 每次改动 +1。
    *
    * 用来让「按时间挂到字幕行上」的缓存（见 ``_trTimedSorted``）失效重建。
+   *
+   * ⚠️ **按来源各存各的**（2026-12-02）⇒ 读写口在上面的 getter 区。
    */
-  _trVer: 0,
-  _trTimedCache: null,
-  _trTimedVer: -1,
 
   /**
    * **翻译的单位**：``"sentence"``（后端按标点断句）还是 ``"line"``
@@ -713,17 +886,15 @@ const Qwen3Asr = {
    * **逐行**跟着（YouTube 的 cue 对 cue）。句子级做不到：一句跨 3 行时
    * 译文只挂得上最后那行，中间两行光秃秃，而且译文永远慢半拍（实测
    * 字幕行 ~1.5 s 一行、译文 3~9 s 一句 ⇒ 看着像「不是实时翻译」）。
-   */
-  _trMode: "sentence",
-  /** 行级翻译：给每行编的序号（前端自己编，后端原样带回）。 */
-  _trLineSeq: 0,
-  /**
-   * 槽位号 → 已经要过的**文本** + **什么时候要的**。
    *
+   * ⚠️ **按来源各存各的**（2026-12-02）—— 「音频文件」是逐句、「含音轨的
+   *    视频」是逐行 ⇒ 两者**同时**有结果时不能共用一个单位。
+   *
+   * 行级翻译：给每行编的序号（前端自己编，后端原样带回）。
+   * 槽位号 → 已经要过的**文本** + **什么时候要的** ——
    * ⚠️ 带上时间戳是为了能判断「要了但**一直没回来**」⇒ 过期后**重要
    * 一次**（否则那一行**永远没有译文** —— 见 :data:`TR_REQ_STALE_MS`）。
    */
-  _trLineReq: new Map(),
   /**
    * **全局翻译请求的闸门**（时间戳，毫秒）。
    *
@@ -755,12 +926,13 @@ const Qwen3Asr = {
    * :meth:`_trRefresh` 的说明。
    */
   _trPending: null,
-  /** 行序号 → 槽位号（译文回来时据此对回是哪一行）。 */
-  _trLineIdBySeq: new Map(),
-  /** 槽位号 → 这一行当前的请求 {seq, item, text}。 */
-  _trLineSlot: new Map(),
-  /** 槽位号 → 译文（**按槽位对**，不按行 id —— 文本改了行 id 就变了）。 */
-  _trLineTr: new Map(),
+  /**
+   * 行序号 → 槽位号（译文回来时据此对回是哪一行）。
+   * 槽位号 → 这一行当前的请求 {seq, item, text}。
+   * 槽位号 → 译文（**按槽位对**，不按行 id —— 文本改了行 id 就变了）。
+   *
+   * ⚠️ **按来源各存各的**（2026-12-02）⇒ 读写口在上面的 getter 区。
+   */
   /**
    * 句子级（音频文件来源）：**已经要过的句子文本**。
    *
@@ -773,10 +945,11 @@ const Qwen3Asr = {
    *
    * ⚠️ 值 = ``{text, at}`` —— 带上时间戳才能判断「要了但一直没回来」
    * ⇒ 过期后重要一次（见 :data:`TR_REQ_STALE_MS`）。
+   *
+   * ⚠️ **按来源各存各的**（2026-12-02）⇒ 读写口在上面的 getter 区。
+   *
+   * 句子级翻译的请求序号（前端自己编，后端原样带回）。
    */
-  _trSentReq: new Map(),
-  /** 句子级翻译的请求序号（前端自己编，后端原样带回）。 */
-  _trSentSeq: 0,
 
   init() {
     if (this._inited) return;
@@ -869,9 +1042,16 @@ const Qwen3Asr = {
         // :data:`TR_REQ_MAX_ATTEMPTS` 封顶 ⇒ 不再自动重试 ⇒
         // ⇒ 用户手动「关掉再打开」= **显式地说「再试一遍」** ⇒
         // ⇒ 给它们**再试一次**的机会（译文还在，只是重试次数归零）。
-        this._trLineReq.forEach((req, slot) => {
-          this._trLineReq.set(slot, { text: req.text, at: 0, tries: 1 });
-        });
+        //
+        // ⚠️⚠️ **三个来源逐份清**（2026-12-02）—— 译文按来源各存各的 ⇒
+        //    用户重新打开开关时，**每个来源**翻不出来的那几行都该再试一次
+        //    （不只当前看的那一个）。
+        for (const k of Object.keys(this._srcStates)) {
+          const b = this._srcStates[k];
+          b.trLineReq.forEach((req, slot) => {
+            b.trLineReq.set(slot, { text: req.text, at: 0, tries: 1 });
+          });
+        }
       }
       this._trSet({ enabled: on });
     });
@@ -883,12 +1063,20 @@ const Qwen3Asr = {
       // ⚠️ **这里只管「显示语言」** —— **不碰**「配音导出」的「导出语言」
       // （那是**产物**的语言 ⇒ 由用户**显式**决定 ⇒ 2026-11-27 起两者
       // 在 UI 上就分开了，不再同名也不再联动）。
-      this._tr.items = [];
-      this._trLineTr.clear();
-      this._trLineReq.clear();
-      this._trLineSlot.clear();
-      this._trSentReq.clear();
-      this._trVer++;
+      //
+      // ⚠️⚠️ **三个来源的译文都作废**（2026-12-02）—— 译文按来源各存各的，
+      //    但**显示语言是全卡一个** ⇒ 换了语言 ⇒ 三份译文**全是旧语言的**
+      //    ⇒ 逐份清掉。
+      for (const k of Object.keys(this._srcStates)) {
+        const b = this._srcStates[k];
+        b.trItems = [];
+        b.trVer++;
+        b.trLineTr.clear();
+        b.trLineReq.clear();
+        b.trLineSlot.clear();
+        b.trSentReq.clear();
+        b.trLineIdBySeq.clear();
+      }
       this._trRender();
       this._renderVideoSubtitle();
       this._renderTranscript();
@@ -1067,8 +1255,17 @@ const Qwen3Asr = {
     const kind_ = this._source;
     const $ = (id) => document.getElementById(id);
 
-    // ⚠️ **来源变了 → 上一来源的识别结果不能留在界面上**。
+    // ⚠️ **来源变了 ⇒ 画面按「新来源」的那一份重画**（2026-12-02）。
     //
+    // ⚠️⚠️ **现在不用清任何结果了** —— 三个来源的「实时结果」**各存各的**
+    //    （见 `_newSrcState`）⇒ 切页签**不碰**别的来源的结果 ⇒
+    //    切回上一个来源，它自己的结果**还在**。
+    //
+    // 原来这里是「来源一变就清掉上一来源的结果」（见下面的历史说明）——
+    // 那是因为结果**全卡共用一份** ⇒ 不清就会串台。现在按来源分开存了，
+    // 串台**从根上没了** ⇒ 改成「按新来源重画」。
+    //
+    // ---- 历史（串台 bug 的根因，留着当背景） ----
     // 症状（用户实测）：「音频文件」识别结束后切到「含音轨的视频」，
     // 画面下方凭空多出一句「嗯哼。」—— 那是**音频文件**第 1 轮的
     // 瞬时猜测（committed='' / unfixed='嗯哼。'），第 2 轮就被回滚
@@ -1078,8 +1275,6 @@ const Qwen3Asr = {
     //   1. ``this.rounds`` 跨来源保留 → 视频字幕按播放头取轮时取到了
     //      上一来源的轮次；
     //   2. 字幕取的是那一轮的 ``unfixed`` —— 那是**会被回滚**的猜测。
-    //
-    // 修法：来源一变就清掉上一来源的结果（正在跑的那次不能丢，见下）。
     if (prev && prev !== kind_) {
       this._onSourceChanged();
     }
@@ -1370,18 +1565,61 @@ const Qwen3Asr = {
    * * 但字幕**必须**清 —— 它会把别的媒体的文字画到当前画面上。
    *
    * 双保险：``_renderVideoSubtitle()`` 里还有一道来源守卫
-   * （``_roundsSource !== "video"`` 就清空），所以即使识别中途切来源，
+   * （不在视频页签就清空），所以即使识别中途切来源，
    * 字幕也不会串台。
+   *
+   * ⚠️⚠️ **现在**轮次 / 句子 / 译文**按来源各存各的**（2026-12-02）⇒
+   *    切页签**不用**再清任何结果 ⇒ 切回上一个来源，它自己的结果**还在**
+   *    （原来切来源就把结果搅在一起 ⇒ 跑视频会把音频文件的结果抹掉）。
    */
   _onSourceChanged() {
     const sub = document.getElementById("asr-video-sub");
     if (sub) this._subClear(sub);
     // 时间轴缓存也跟着作废 —— 轮次是**上一来源**的。
     this._subInvalidate();
-    // 音轨在容器里的起点是**上一个文件**的 → 必须归零，否则播放头换算
-    // 播放头 = 容器时间 - 音轨起点
-    // 会算错（切到视频后按旧偏移取值 → 字幕取到错误的轮次）。
-    this._audioOriginSec = 0;
+    // ⚠️ **音轨起点偏移不用再归零了**（2026-12-02）—— 它现在**按来源各存
+    //    各的**（`_bag().audioOriginSec`）⇒ 切页签不会把视频的偏移冲掉
+    //    （归零 ⇒ 切回视频后播放头换算错 ⇒ 字幕取到错误的轮次）。
+    // ⇒ 新的一段识别开始时由 `start()` 归零**自己那份**。
+    this._onSourceSwitched();
+  },
+
+  /**
+   * **切页签后的重画**（2026-12-02）。
+   *
+   * ⚠️ **为什么必须重画**：三个来源的「实时结果」**各存各的** ⇒ 切页签
+   *    之后，画面上要按**新来源**的那一份重画 ⇒ 否则看到的是**上一个来源**
+   *    的内容（或者一个空框）。
+   *
+   * ⚠️ **渲染缓存也要作废**：字幕时间轴 / 转写框的行 / 轮次面板的增量
+   *    缓存都是**上一来源**的 ⇒ 不作废就会画出上一来源的残留。
+   */
+  _onSourceSwitched() {
+    // ---- 渲染缓存作废（都是上一来源的） ----
+    this._subInvalidate();
+    this._trTl = null;        // 转写框已同步的那份时间轴
+    this._trRows = [];        // 转写框的行元素
+    this._trCur = -1;         // 当前行下标
+    this._roundsShown = 0;     // 轮次面板已经画到第几轮
+    this._roundsPrev = "";    // 上一轮的有效 committed
+    this._roundsDirty = true; // DOM 跟数据对不上 ⇒ 整表重建
+    // ⚠️ **「已识别的音频区间」跟着视频来源走** ⇒ 切回视频要**重建**
+    //    （否则「拖动要不要重开识别」会一直判「没识别过」⇒ 白烧算力）。
+    if (this._source === "video") {
+      this._rebuildSubRanges(this._bag("video").rounds);
+    }
+    // ---- 按新来源重画「实时结果」 ----
+    if (this._source === "file") {
+      this._sentPaintFile();
+      this._renderRounds();
+    } else if (this._source === "video") {
+      this._renderTranscript();
+      this._renderRounds();
+    } else {
+      this._sentPaint();
+    }
+    this._syncResultBoxes();
+    this._syncResultCount();
   },
 
   /* ------------------------------------------------------------------ *
@@ -2068,7 +2306,10 @@ const Qwen3Asr = {
     // 切换来源时仍然留在 ``this.rounds`` 里 —— 拿它渲染字幕，就会把
     // 别的媒体的轮次画到这个视频画面上（实测：切到视频后字幕显示
     // 「嗯哼。」，而视频当时还没开始识别）。
-    if (this._source !== "video" || this._roundsSource !== "video") {
+    //
+    // ⚠️⚠️ **现在轮次按来源各存各的**（2026-12-02）⇒ 视频页签上的
+    //    ``this.rounds`` **就是视频自己的那份** ⇒ 只需判「是不是视频页签」。
+    if (this._source !== "video") {
       this._subClear(sub);
       return;
     }
@@ -2267,7 +2508,11 @@ const Qwen3Asr = {
     const box = document.getElementById("asr-transcript");
     if (!box) return;
     const live = document.getElementById("asr-live");
-    const isVideo = this._source === "video" && this._roundsSource === "video";
+    // ⚠️⚠️ **只看当前是不是视频页签**（2026-12-02）—— 视频来源的轮次现在
+    //    **按来源各存各的** ⇒ 视频页签上的轮次**永远是视频自己的** ⇒ 不用
+    //    再加「这批轮次是不是视频的」这道条件（那道条件会让「先识别音频
+    //    文件、再切视频」时整个框消失）。
+    const isVideo = this._source === "video";
     if (live) {
       live.classList.toggle("asr-live-video", isVideo);
       // ⚠️ **实时来源的归属守卫** —— 单行文字框显示的是「**最近一批**」
@@ -2278,6 +2523,10 @@ const Qwen3Asr = {
       // ⚠️ **文件 ↔ 视频之间不藏**：那两栏是同一批结果的两种视图
       // （视频来源多一个「字幕同款转写框」）—— 藏了的话，视频的识别
       // 结果在切回文件页签后就**彻底看不见**了（U18 的契约）。
+      //
+      // ⚠️⚠️ **现在各来源各存各的**（2026-12-02）⇒ 文件与视频是**两批
+      //    不同的结果**了 ⇒ 这条「不藏」的理由已经不成立，但**结论不变**
+      //    （藏了反而更糟：切回文件页签看不到自己的结果）。
       // 真正要挡住的是「画到画面上」的那几处：视频字幕 / 转写框靠
       // ``_roundsSource`` 把关（见 ``_renderVideoSubtitle``）。
       live.classList.toggle("asr-live-notfile", !this._isFileSource());
@@ -2836,8 +3085,12 @@ const Qwen3Asr = {
     if (!snap) return;
     this.snapshot = snap;
     // 音轨在容器里的起点 —— 视频来源要靠它换算播放头 ↔ 音频时间。
+    //
+    // ⚠️⚠️ **写进「这一批」的来源那一份**（2026-12-02）—— 快照是**服务端
+    //    最后那一次识别**的 ⇒ 用户停在别的来源时，不能把它写进**那个**
+    //    来源的份里（否则切回视频时偏移是错的）。
     if (snap.audio_origin_sec !== undefined && snap.audio_origin_sec !== null) {
-      this._audioOriginSec = Number(snap.audio_origin_sec) || 0;
+      this._bag(this._owner()).audioOriginSec = Number(snap.audio_origin_sec) || 0;
     }
     const state = snap.state || "idle";
     const badge = document.getElementById("asr-state-badge");
@@ -3435,11 +3688,15 @@ const Qwen3Asr = {
    * ``force`` —— **服务端说了算**时用（刷新恢复：服务端说这是视频就是
    * 视频，前端猜不得）；否则**只认领一次**（识别中途切来源时，轮次仍
    * 属于**原来源**，覆盖会把译文挂到错的行上）。
+   *
+   * ⚠️⚠️ **翻译的单位写进「那个来源」那一份**（2026-12-02）—— 三个来源
+   *    的结果**同时**存在时，「音频文件」是逐句、「含音轨的视频」是逐行
+   *    ⇒ 单位不能是全卡共用一个。
    */
   _claimRoundsSource(kind, force) {
     if (!force && this._roundsSource) return;
     this._roundsSource = kind;
-    this._trMode = (kind === "video") ? "line" : "sentence";
+    this._bag(kind).trMode = (kind === "video") ? "line" : "sentence";
   },
 
   /**
@@ -3450,8 +3707,8 @@ const Qwen3Asr = {
    */
   _trDropLineItem(item) {
     if (!item) return;
-    const pos = this._tr.items.findIndex((x) => x.index === item.index);
-    if (pos >= 0) this._tr.items.splice(pos, 1);
+    const pos = this._trItems.findIndex((x) => x.index === item.index);
+    if (pos >= 0) this._trItems.splice(pos, 1);
     this._trVer++;
   },
 
@@ -3584,7 +3841,7 @@ const Qwen3Asr = {
     //    unavailable）广播出来的 text 是「原文（未翻译）」⇒ 不算它
     //    「有译文」⇒ 它才有机会**重试**（见下面）。
     const have = new Set();
-    for (const it of (this._tr.items || [])) {
+    for (const it of (this._trItems || [])) {
       const src = (it.source || "").trim();
       if (src && (!it.status || it.status === "done")) have.add(src);
     }
@@ -3769,8 +4026,15 @@ const Qwen3Asr = {
    */
   _hasResults() {
     if (this._busy() || this._starting) return true;
-    if (this.rounds && this.rounds.length) return true;
-    if (this._tr && this._tr.items && this._tr.items.length) return true;
+    // ⚠️⚠️ **三个来源逐份看**（2026-12-02）—— 结果**按来源各存各的** ⇒
+    //    只看当前来源的话，切到某个**空**的来源时「清空」会变灰 ⇒ 用户
+    //    明明在别的来源还有结果，却清不掉。
+    for (const k of Object.keys(this._srcStates)) {
+      const b = this._srcStates[k];
+      if (b.rounds && b.rounds.length) return true;
+      if (b.trItems && b.trItems.length) return true;
+      if (b.sentences && b.sentences.length) return true;
+    }
     if (this._interp && this._interp.segs && this._interp.segs.size) return true;
     if (this.snapshot && this.snapshot.last_result) return true;
     // ⚠️ **配音导出那边也算**（逐句结果，或服务端还有作业）。
@@ -3801,7 +4065,7 @@ const Qwen3Asr = {
     const bits = [this._tr.modelStatus || "翻译未启用"];
     if (this._tr.enabled) {
       bits.push("实时翻译已开启");
-      const n = this._tr.items.length;
+      const n = this._trItems.length;
       if (n) bits.push(`已译 ${n} 句`);
     }
     return bits.join(" · ");
@@ -4017,7 +4281,7 @@ const Qwen3Asr = {
       return this._trTimedCache;
     }
     const out = [];
-    for (const it of this._tr.items) {
+    for (const it of this._trItems) {
       if (it.start_sec === null || it.end_sec === null) continue;
       out.push(it);
     }
@@ -4315,8 +4579,14 @@ const Qwen3Asr = {
       //    必须把它放回去，否则这一轮的实时帧会被当成「迟到的」丢掉。
       this._ignoreRounds = false;
       // 新会话 ⇒ 上一轮的译文也清掉（句序号会从头数）
-      this._tr.items = [];
-      this._trVer++;   // 版本号 +1 ⇒ 缓存失效
+      //
+      // ⚠️⚠️ **只清「浏览器麦克风」那一份**（2026-12-02）—— 译文**按来源
+      //    各存各的** ⇒ 开麦克风**不该**把音频文件的译文抹掉**。
+      const micBag = this._bag("browser");
+      micBag.trItems = [];
+      micBag.trVer++;   // 版本号 +1 ⇒ 缓存失效
+      micBag.trSentSeq = 0;
+      micBag.trSentReq.clear();
       this._trRender();
       // ⚠️ **句子流也清** —— 上一轮画出来的句子要撤掉（否则两轮混在
       // 一个框里）。只清麦克风这个框 —— 文件来源的结果**不受影响**。
@@ -4816,12 +5086,16 @@ const Qwen3Asr = {
     // 服务端什么都没有 → 不动界面（首次进入页面就是这个分支）。
     if (!server.length && !src.kind) return;
 
+    const kind = (src.kind === "video") ? "video" : "file";
     // 服务端那份是**同一批轮次的前缀**（服务端先把轮次记进 ``_rounds``
     // 再广播给 WS → 浏览器收到的每一条服务端都已经有了）；本地多出来
-    // 的是「拉取窗口内」新到的 → 合并，别覆盖也别重复。
-    const merged = this._mergeRounds(server, this.rounds);
+    // 是「拉取窗口内」新到的 → 合并，别覆盖也别重复。
+    //
+    // ⚠️⚠️ **跟「那个来源」那份本地轮次合并**（2026-12-02）—— 轮次按来源
+    //    各存各的 ⇒ 拿**别的**来源的本地轮次来合并 ⇒ 会把两个来源的轮次
+    //    搅进同一份里。
+    const merged = this._mergeRounds(server, this._bag(kind).rounds);
 
-    const kind = (src.kind === "video") ? "video" : "file";
     const path = (typeof src.path === "string") ? src.path.trim() : "";
     if (path) {
       // 设备端路径 → 播放器能重新加载。浏览器上传的 File 对象**刷新后
@@ -4946,6 +5220,11 @@ const Qwen3Asr = {
     //    还能点「生成配音版」⇒ 两个一起跑。
     // ⇒ ``_starting`` 也算「识别在跑」（见 ``_dubSyncButtons``）。
     this._dubSyncButtons();
+    // ⚠️⚠️ **新一轮只清「当前来源」那一份**（2026-12-02）—— 三个来源的
+    //    「实时结果」**各自独立** ⇒ 跑视频**不该**把音频文件的结果抹掉
+    //    （原来这里清的是**全卡共用**的那份 ⇒ 用户跑完音频文件再跑视频，
+    //    切回音频文件页签就变成空的了）。
+    //    下面这些读写口都落在**当前来源**那一份上（见 `_bag`）。
     this.rounds = [];
     this._roundGen++;            // 新的一批轮次 → 作废在途的「刷新恢复」
     this._stopInitiated = false;  // 新的一批 → 「谁停的」重新算
@@ -4955,12 +5234,15 @@ const Qwen3Asr = {
     // ⚠️ **句序号会重新从 1 数**（后端每次识别换一个序号区间，见
     // ``service.py`` 的 ``_TR_FILE_INDEX_BASE``）⇒ 不清的话上一批的
     // 译文会**留在列表里**，跟这一批混在一起。
-    this._tr.items = [];
+    this._trItems = [];
     this._trVer++;   // 版本号 +1 ⇒ 缓存失效
     this._trRender();
     // ⚠️ **新的一批 ⇒ 句子流也清空** —— 句子序号从头数 ⇒ 上一批的句子
     // 不清的话会**接着**这一批往下画（两批混在一个框里）。
-    this._sentClear(["asr-sentences"]);
+    //
+    // ⚠️⚠️ **只清「音频文件」那份**（2026-12-02）—— 句子流**只有音频文件
+    //    来源有**（视频走字幕转写框）⇒ 跑视频时**不该**动音频文件的句子。
+    if (this._source === "file") this._sentClear(["asr-sentences"]);
     // ⚠️⚠️ **新的一批 ⇒ 配音导出的结果面板也收起来**（2026-11-27）——
     //    「配音导出有内容 ⇒ 藏掉实时结果」那条合并规则是**粘的**
     //    （``_dub.hasRows`` 一直是 true）⇒ 不收的话，用户点「开始识别」
@@ -4984,9 +5266,12 @@ const Qwen3Asr = {
     // 句子级（音频文件）的记账也归零 —— 新的一批 ⇒ 句子从头数
     this._trSentSeq = 0;
     this._trSentReq.clear();
-    // 记下这批轮次来自**哪个来源** —— 视频字幕靠它判断「该不该渲染」
-    // （否则会拿上一来源的轮次画到当前视频上，见 _onSourceChanged）。
+    // 记下这批轮次来自**哪个来源** —— WS 帧按它归位（见 `_owner`），
+    // 视频字幕靠它决定「该不该渲染」（见 `_onSourceChanged`）。
     this._roundsSource = this._source;
+    // ⚠️ **新的一段 ⇒ 音轨起点偏移归零**（2026-12-02）—— 偏移是**这个
+    //    来源这一段**的 ⇒ 跑新的一段（换了文件）不能沿用上一段的。
+    this._audioOriginSec = 0;
     // 轮次换了 → 字幕时间轴重建
     this._subInvalidate();
     this._renderRounds();
@@ -5120,6 +5405,10 @@ const Qwen3Asr = {
     // ⚠️ **本地先清，不等服务器** —— 点了就该立刻看到「清空了」。
     // ``POST /reset`` 要等在飞的那次 RPC 被打断才返回（实测 ~1 s），
     // 等它才清 → 用户会觉得「点了没反应」。
+    // ⚠️⚠️ **「清空」= 把**三个来源**的结果全清掉**（2026-12-02）——
+    //    三个来源的「实时结果」**各存各的** ⇒ 这里要**逐份**清 ⇒ 只清
+    //    当前来源的话，另外两份会**留着**（用户以为没清干净）。
+    this._clearAllSrcStates();
     this.rounds = [];
     this._roundGen++;          // 清空 → 作废在途的「刷新恢复」
     this._roundsSource = "";
@@ -5134,7 +5423,7 @@ const Qwen3Asr = {
     //   （服务端把同一句又送去翻译了）。
     this._liveClearLocal();
     // 译文也一起清（服务端 /reset 也会清统计）
-    this._tr.items = [];
+    this._trItems = [];
     this._trLineTr.clear();   // 行级译文（视频来源）也一起清
     this._trLineReq.clear();
     this._trLineSlot.clear();
@@ -5194,7 +5483,10 @@ const Qwen3Asr = {
     //
     // 服务端那边也做了同一件事的另一半：``/reset`` 会把翻译队列的**代数**
     // +1 ⇒ 之后才回来的译文**根本不会推过来**。
-    this._tr.items = [];
+    //
+    // ⚠️⚠️ **再清一次「三个来源」那三份**（2026-12-02）—— 见上面。
+    this._clearAllSrcStates();
+    this._trItems = [];
     this._trLineTr.clear();   // 行级译文（视频来源）也一起清
     this._trLineReq.clear();
     this._trLineSlot.clear();
@@ -5256,13 +5548,17 @@ const Qwen3Asr = {
    *   （回归脚本从 ``#asr-live-committed`` 读最终文本）⇒ 由 CSS 隐藏。
    * * **音频文件** ⇒ 句子流（原文 + 译文成对），见 `_sentPaintFile`。
    * * **麦克风** ⇒ 它自己的框（`_liveRender`）。
+   *
+   * ⚠️ ``own`` = 这一批数据属于哪个来源（2026-12-02）；不传 = 当前来源。
    */
-  _renderLive(committed, unfixed) {
+  _renderLive(committed, unfixed, own) {
     const c = document.getElementById("asr-live-committed");
     const u = document.getElementById("asr-live-unfixed");
     if (c) c.textContent = committed || "";
     if (u) u.textContent = unfixed || "";
-    this._sentUnfixed = unfixed || "";
+    // ⚠️⚠️ **「未确认尾巴」归「这一批」的来源**（2026-12-02）—— 见 round 帧。
+    //    不传 ``own`` = 当前来源。
+    this._bag(own || this._source).sentUnfixed = unfixed || "";
     if (this._source !== "file") return;      // 视频走转写框；麦克风走自己的框
     this._sentPaintFile();
   },
@@ -5272,15 +5568,21 @@ const Qwen3Asr = {
    *
    * ⚠️ **只收「音频文件」来源的** —— 视频来源的结果走「字幕同款转写框」
    * （那里已经是「原文 + 译文」成对）⇒ 再收一份句子，两处内容对不上。
+   *
+   * ⚠️⚠️ **收进「这一批」的来源那一份**（2026-12-02）—— ``own`` 不传就
+   *    用当前来源。⚠️ **不能拿当前来源判**（用户识别途中切了页签 ⇒ 当前
+   *    来源已经不是这一批的来源了 ⇒ 句子会**收丢**）。
    */
-  _sentPush(list) {
-    if (this._source !== "file") return;
+  _sentPush(list, own) {
+    const kind = own || this._source;
+    if (kind !== "file") return;
     if (!Array.isArray(list)) return;
+    const sents = this._bag("file").sentences;
     for (const s of list) {
       if (!s) continue;
       // ⚠️ ``tr`` = 这句话**真的送去翻译了**吗（服务端给的）⇒ 译文位
       // 该显示「翻译中」还是空着。
-      this._sentences.push({
+      sents.push({
         i: Number(s.i) || 0,
         t: s.t || "",
         tr: !!s.tr,
@@ -5293,11 +5595,16 @@ const Qwen3Asr = {
    *
    * 句子由**服务端**切（随 round 帧的 ``sentences`` 送来），尾巴由服务端
    * 算好（``sentence_tail``）⇒ 前端只负责**画**。
+   *
+   * ⚠️⚠️ **画的是「音频文件」那一份**（2026-12-02）—— 这个框属于音频文件
+   *    来源 ⇒ 不管当前停在哪个页签，它的内容都来自**音频文件**那份状态
+   *    （否则在视频页签上重画 ⇒ 会把音频文件的句子**抹成空**）。
    */
   _sentPaintFile() {
     const box = document.getElementById("asr-sentences");
     if (!box) return;
-    this._renderSentences(box, this._sentences, this._sentTail, this._sentUnfixed);
+    const b = this._bag("file");
+    this._renderSentences(box, b.sentences, b.sentTail, b.sentUnfixed, b);
   },
 
   /**
@@ -5320,7 +5627,10 @@ const Qwen3Asr = {
       // ``_submit_translation``）⇒ 翻译开着就一定会来 ⇒ 可以占「翻译中」。
       sentences.push({ i: i + 1, t: segs[i], tr: !!this._tr.enabled });
     }
-    this._renderSentences(box, sentences, L.committed || "", L.unfixed || "");
+    // ⚠️⚠️ **译文取「浏览器麦克风」那一份**（2026-12-02）—— 这个框属于
+    //    麦克风来源 ⇒ 不管当前停在哪个页签，它的译文都来自麦克风那份状态。
+    this._renderSentences(box, sentences, L.committed || "", L.unfixed || "",
+      this._bag("browser"));
   },
 
   /**
@@ -5332,15 +5642,20 @@ const Qwen3Asr = {
    *
    * ``ids`` —— 只清哪几个框（不传 = 两个都清）。两条来源各有一个框，
    * 换来源时**不该**把另一条的结果也抹掉。
+   *
+   * ⚠️⚠️ **状态跟着框走**（2026-12-02）—— 每个框属于**一个来源** ⇒
+   *    清哪个框就清**那个来源**的那份状态 ⇒ 别的来源的结果**不受影响**
+   *    （原来清的是**全卡共用**的那份 ⇒ 跑视频会把音频文件的句子流抹掉）。
    */
   _sentClear(ids) {
-    this._sentences = [];
-    this._sentTail = "";
-    this._sentUnfixed = "";
     const list = (ids && ids.length)
       ? ids
       : ["asr-sentences", "asr-rt-sentences"];
     for (const id of list) {
+      const b = this._bagOfBox(id);
+      b.sentences = [];
+      b.sentTail = "";
+      b.sentUnfixed = "";
       const box = document.getElementById(id);
       if (!box) continue;
       if (box._sentRows) {
@@ -5353,6 +5668,17 @@ const Qwen3Asr = {
   },
 
   /**
+   * 一个「实时结果」框属于**哪个来源**（2026-12-02）。
+   *
+   * ⚠️ **三个框各属一个来源** ⇒ 状态跟着框走 ⇒ 清 A 的框不会动 B 的状态。
+   */
+  _bagOfBox(id) {
+    if (id === "asr-sentences") return this._bag("file");
+    if (id === "asr-rt-sentences") return this._bag("browser");
+    return this._bag();
+  },
+
+  /**
    * 渲染「句子流」：一句一句，**原文 + 译文成对**。
    *
    * ⚠️ **译文不再单独一栏** —— 那一栏把原文又抄了一遍（与结果框逐字
@@ -5362,8 +5688,11 @@ const Qwen3Asr = {
    * ⚠️ **增量渲染** —— 句子会一直增加（长音频几千句）⇒ 每帧重建整个
    * DOM 不可接受（同 ``_renderRounds`` 的教训）⇒ 新句才建节点，老句只
    * 更新译文那一行。
+   *
+   * ⚠️ ``bag`` —— 这个框**属于哪个来源**（2026-12-02）⇒ 译文从**那一份**
+   *    里配对（不传 = 当前来源）。
    */
-  _renderSentences(box, sentences, tail, unfixed) {
+  _renderSentences(box, sentences, tail, unfixed, bag) {
     if (!box) return;
     // ⚠️ **先记「用户是不是在底部」**（渲染**之前**）—— 渲染完再判断就
     //    晚了：新句子把 ``scrollHeight`` 撑大 ⇒ 永远判成「不在底部」⇒
@@ -5383,9 +5712,13 @@ const Qwen3Asr = {
     // （句子序号在两次识别之间会重排，不能拿它当键）。
     //
     // ⚠️ **「实时翻译」关着 ⇒ 不配对**（只隐藏，不删除 —— 见开关的处理）
+    //
+    // ⚠️⚠️ **译文从「这个框所属来源」那一份里取**（2026-12-02）—— 不传
+    //    ``bag`` = 当前来源。
+    const owner = bag || this._bag();
     const trBySrc = new Map();
     if (this._tr.enabled) {
-      for (const it of (this._tr.items || [])) {
+      for (const it of (owner.trItems || [])) {
         const src = (it.source || "").trim();
         if (src && !trBySrc.has(src)) trBySrc.set(src, it);
       }
@@ -6460,22 +6793,37 @@ const Qwen3Asr = {
     //    配音导出面板**替代不了**它 ⇒ 留着。
     const dubHas = !!(this._dub && this._dub.hasRows);
     // 音频文件 · 句子流
+    //
+    // ⚠️⚠️ **合并规则也按来源走**（2026-12-02）—— 「同传」**只有麦克风
+    //    来源有**（2026-11-26 起）、「配音导出」**只有文件 / 视频来源有**
+    //    ⇒ 一条规则**只该藏它自己那一份**的框 ⇒ 否则「跑完麦克风再切到音频
+    //    文件」时，麦克风的同传结果会把**音频文件的实时结果**藏掉
+    //    （用户看到的「实时结果」框凭空消失）。
     const sents = document.getElementById("asr-sentences");
     if (sents) {
       sents.classList.toggle("hidden",
-        this._source !== "file" || interpHas || dubHas);
+        this._source !== "file" || dubHas);
     }
-    // 麦克风 · 句子流
+    // 麦克风 · 句子流（**同传结果**是它自己的更完整版本 ⇒ 有同传就藏它）
     const rtSents = document.getElementById("asr-rt-sentences");
     if (rtSents) {
       rtSents.classList.toggle("hidden",
-        this._isFileSource() || interpHas || dubHas);
+        this._isFileSource() || interpHas);
     }
     // 视频 · 字幕文本（**它自己的规则**在 ``_renderTranscript`` 里）
+    //
+    // ⚠️⚠️ **视频页签的转写框一直都在**（2026-12-02）—— 三个来源的「实时
+    //    结果」**各自独立** ⇒ 切到视频页签时，它自己的那个框**必须在**
+    //    （哪怕还没识别、里面是空的）⇒ 之前那个 ``_roundsSource === "video"``
+    //    的附加条件会让「先识别音频文件、再切视频」时整个框**消失**
+    //    （用户看不到自己的实时结果区）。
     const tr = document.getElementById("asr-transcript");
     if (tr) {
-      const isVideo = this._source === "video" && this._roundsSource === "video";
-      tr.classList.toggle("hidden", !isVideo || interpHas);
+      const isVideo = this._source === "video";
+      // ⚠️ **不按「同传有内容」藏它**（2026-12-02）—— 同传**只有麦克风
+      //    来源有** ⇒ 它跟视频的转写框**不是同一批内容** ⇒ 藏了就是
+      //    「麦克风跑过之后，视频的实时结果框凭空消失」。
+      tr.classList.toggle("hidden", !isVideo);
     }
     // ⚠️ 顶上那一行提示也跟着走（源语言 → 显示语言）。
     this._syncLiveCap();
@@ -6909,7 +7257,13 @@ const Qwen3Asr = {
         }
         // ⚠️ 「清空」之后迟到的轮次帧 → 忽略（否则清完又长回来）。
         if (this._ignoreRounds) break;
-        this.rounds.push({
+        // ⚠️⚠️ **这一批轮次属于「正在跑的那个来源」**（2026-12-02）——
+        //    三个来源的「实时结果」**各存各的** ⇒ 用户在识别途中切了页签，
+        //    这批轮次也必须回到**它自己那份**里（否则会落进用户正在看的
+        //    另一个来源 ⇒ 两边都串了）。
+        const own = this._owner();
+        const bag = this._bag(own);
+        bag.rounds.push({
           round: msg.round,
           committed: msg.committed || "",
           unfixed: msg.unfixed || "",
@@ -6931,7 +7285,7 @@ const Qwen3Asr = {
         // 音轨在容器里的起点（容器里音轨可能晚于画面起点）
         if (msg.audio_origin_sec !== undefined
             && msg.audio_origin_sec !== null) {
-          this._audioOriginSec = Number(msg.audio_origin_sec) || 0;
+          this._bag(own).audioOriginSec = Number(msg.audio_origin_sec) || 0;
         }
         // 记下「这一秒已经识别过了」→ 拖动进度条时靠它判断要不要
         // 把识别**开过去**（见 _maybeFollowSeek）。
@@ -6941,13 +7295,13 @@ const Qwen3Asr = {
         // ⚠️ **句子由服务端切**（随这一帧送来）⇒ 前端不自己断句。
         // 断句口径只有一份（服务端的 `_SentenceSplitter`）—— 自己断就是
         // 两份口径，迟早漂移。
-        this._sentPush(msg.sentences);
+        this._sentPush(msg.sentences, own);
         // 「已确认但还没成句」的尾巴 —— **服务端算好**（``committed`` 是段内
         // 累积文本，前端自己切会跨段错位）。
         if (msg.sentence_tail !== undefined && msg.sentence_tail !== null) {
-          this._sentTail = String(msg.sentence_tail || "");
+          this._bag(own).sentTail = String(msg.sentence_tail || "");
         }
-        this._renderLive(msg.committed || "", msg.unfixed || "");
+        this._renderLive(msg.committed || "", msg.unfixed || "", own);
         this._renderRounds();
         this._renderVideoSubtitle();
         // ⚠️ **行级翻译**：时间轴长了一行 ⇒ 之前那行**定稿**了 ⇒ 该要
@@ -6956,7 +7310,7 @@ const Qwen3Asr = {
         const empty = document.getElementById("asr-empty");
         if (empty) empty.classList.add("hidden");
         if (this.snapshot) {
-          this.snapshot.round_count = this.rounds.length;
+          this.snapshot.round_count = this._bag(own).rounds.length;
           this.snapshot.language = msg.language || this.snapshot.language;
           this._applySnapshot(this.snapshot);
         }
@@ -6998,6 +7352,16 @@ const Qwen3Asr = {
         //    状态行还写着「已译 N 句」（跟旁边的「已清空」自相矛盾）。
         //    ⇒ 同一个开关（``_ignoreRounds``：清空 ⇒ true，新一轮 ⇒ false）。
         if (this._ignoreRounds) break;
+        // ⚠️⚠️ **这条译文归哪一份**（2026-12-02）—— 三个来源的「实时结果」
+        //    **各存各的** ⇒ 这条译文属于**哪一批识别**就进哪一份：
+        //      * 实时会话（麦克风）⇒ 浏览器麦克风那份；
+        //      * 文件 / 视频批次 ⇒ 那一批的来源那份（``_owner()``）。
+        //    ⇒ 用户在识别途中切了页签，译文也**不会**跑错地方。
+        const own = (msg.stream_id && this._live.streamId
+          && msg.stream_id === this._live.streamId)
+          ? "browser"
+          : this._owner();
+        const bag = this._bag(own);
         const it = {
           index: Number(msg.index) || 0,
           source: msg.source || "",
@@ -7021,13 +7385,13 @@ const Qwen3Asr = {
         // ⚠️ 按**槽位号**对（``epoch:行号``），不按行 id —— 行 id 里含文本
         // 和时间 ⇒ 模型改个词就变了 ⇒ 译文会「对不上行」。
         let expired = false;
-        if (it.seq !== null && this._trMode === "line") {
-          const slot = this._trLineIdBySeq.get(it.seq);
-          const info = slot ? this._trLineSlot.get(slot) : null;
+        if (it.seq !== null && bag.trMode === "line") {
+          const slot = bag.trLineIdBySeq.get(it.seq);
+          const info = slot ? bag.trLineSlot.get(slot) : null;
           // ⚠️ 这一行**已经又改过**了 ⇒ 这条是**过期**的译文 ⇒ 丢掉
           if (slot && info && info.seq === it.seq) {
             info.item = it;
-            this._trLineTr.set(slot, it);
+            bag.trLineTr.set(slot, it);
             // ⚠️ **翻失败了**（``failed`` / ``unavailable``）⇒ 这一行
             //    **没有**译文（服务端广播的 text 是「原文」）⇒ 它得
             //    **再要一次** ⇒ 把**重试时间**推到现在 ⇒ 等够
@@ -7035,12 +7399,12 @@ const Qwen3Asr = {
             //
             // ⚠️ ``skipped``（源语 == 目标语）**不重试** —— 再要也是同一个。
             if (it.status && it.status !== "done" && it.status !== "skipped") {
-              const req = this._trLineReq.get(slot);
+              const req = bag.trLineReq.get(slot);
               // ⚠️ **重试次数要带上**（2026-11-26）—— 否则这里把 ``tries``
               // 抹掉 ⇒ 封顶失效 ⇒ 无限重试又回来了。
               if (req) {
-                this._trLineReq.set(slot, { text: req.text, at: Date.now(),
-                                           tries: Number(req.tries || 1) });
+                bag.trLineReq.set(slot, { text: req.text, at: Date.now(),
+                                         tries: Number(req.tries || 1) });
               }
             }
           } else {
@@ -7051,9 +7415,9 @@ const Qwen3Asr = {
           //    （否则一句失败的话会**立刻**被重试 ⇒ 热循环）。
           const src = (it.source || "").trim();
           if (src) {
-            for (const [k, v] of this._trSentReq) {
+            for (const [k, v] of bag.trSentReq) {
               if (v && this._trNormText(v.text) === this._trNormText(src)) {
-                this._trSentReq.set(k, { text: v.text, at: Date.now() });
+                bag.trSentReq.set(k, { text: v.text, at: Date.now() });
               }
             }
           }
@@ -7061,13 +7425,13 @@ const Qwen3Asr = {
         // ⚠️ **按句序号覆盖**，不是 append —— 翻译是**乱序完成**的
         //（多实例并行），append 会让字幕顺序乱掉。
         if (!expired) {
-          const pos = this._tr.items.findIndex((x) => x.index === it.index);
-          if (pos >= 0) this._tr.items[pos] = it;
-          else this._tr.items.push(it);
+          const pos = bag.trItems.findIndex((x) => x.index === it.index);
+          if (pos >= 0) bag.trItems[pos] = it;
+          else bag.trItems.push(it);
         }
-        this._tr.items.sort((a, b) => a.index - b.index);
+        bag.trItems.sort((a, b) => a.index - b.index);
         // 版本号 +1 ⇒ 「按时间挂译文」的缓存失效（字幕下一帧就会重画）
-        this._trVer++;
+        bag.trVer++;
         this._trRender();
         this._trSyncUi();
         // 转写框（视频来源）**立刻**补上译文 —— 视频**暂停**时 rAF 循环
@@ -7078,13 +7442,15 @@ const Qwen3Asr = {
       case "done": {
         // ⚠️ 收尾时切出来的**最后一句**跟着这一帧来（没有下一帧可以搭
         // 便车了）⇒ 不接住它，那句话就永远不出现。
-        this._sentPush(msg.sentences);
+        // ⚠️⚠️ **归位到「这一批」的来源**（2026-12-02）—— 见 round 帧。
+        const ownDone = this._owner();
+        this._sentPush(msg.sentences, ownDone);
         // ⚠️ **尾巴要清掉** —— 收尾把尾巴切成了句子 ⇒ 尾巴还留着的话，
         // 那句话在屏幕上出现两遍（一次是尾巴，一次是句子）。
         if (msg.sentence_tail !== undefined && msg.sentence_tail !== null) {
-          this._sentTail = String(msg.sentence_tail || "");
+          this._bag(ownDone).sentTail = String(msg.sentence_tail || "");
         }
-        this._renderLive(msg.text || "", "");
+        this._renderLive(msg.text || "", "", ownDone);
         this._renderRounds();
         // ⚠️ 识别结束 ⇒ **最后一行**也定稿了 ⇒ 把它要过来（不然它永远
         // 没有译文）。
@@ -7104,11 +7470,13 @@ const Qwen3Asr = {
         // 停止 → **正常收尾**，不是失败：把已识别的文本交回界面。
         // （后端在取消时不再广播 error 帧。）
         // ⚠️ 收尾时切出来的**最后一句**跟着这一帧来（同 ``done``）。
-        this._sentPush(msg.sentences);
+        // ⚠️⚠️ **归位到「这一批」的来源**（2026-12-02）—— 见 round 帧。
+        const ownStop = this._owner();
+        this._sentPush(msg.sentences, ownStop);
         if (msg.sentence_tail !== undefined && msg.sentence_tail !== null) {
-          this._sentTail = String(msg.sentence_tail || "");
+          this._bag(ownStop).sentTail = String(msg.sentence_tail || "");
         }
-        this._renderLive(msg.text || "", "");
+        this._renderLive(msg.text || "", "", ownStop);
         this._renderRounds();
         // ⚠️ **要不要把画面也停住，取决于「谁喊的停」**：
         //   * ``internal`` —— 前端为了「拖动进度条 → 重开识别」而停的
