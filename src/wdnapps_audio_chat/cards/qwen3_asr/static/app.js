@@ -887,6 +887,18 @@ const Qwen3Asr = {
     langItems: null,
     voiceItems: null,
     wizardVoice: "",      // 向导里选的音色（"kind:id"）—— 换步会重建 body，得记住
+    // ⚠️ **向导第 4 步「是否导出配音」**（2026-12-08）——
+    //    哨兵值："off" = 不导出（**默认**）/ "on" = 导出。
+    //    ⚠️ 与「实时翻译」的「不翻译」**同构**（同一个记法、同一套语义）。
+    wizardExport: "",     // 向导里选的（"off" / "on"）—— 换步会重建 body，得记住
+    exportOn: false,      // 向导走完后：配音导出开着吗（卡片页用）
+    // ⚠️ **向导里选的导出语言**（2026-12-08）—— 换步会重建 body ⇒ 得记住，
+    //    否则用户在向导里选的导出语言会被无声地冲回默认值。
+    wizardTarget: "",     // provider 的语言码（如 "zh-CN"）
+    // ⚠️ **「识别跑完 ⇒ 自动生成配音版」的扳机**（2026-12-08，方案 B）——
+    //    只有**向导发起**的这一次识别才配自动导出（用户自己后来手点的
+    //    识别**不会**莫名其妙开始导出）。
+    autoExportArmed: false,
   },
 
   /* ---------------- 实时翻译状态（流式同传） ---------------- */
@@ -4259,6 +4271,9 @@ const Qwen3Asr = {
     //    那一步时，翻译那一步的 select **根本不在 DOM 里** ⇒ 早退 ⇒
     //    朗读语言 / 音色的下拉会是空的。
     await this._interpWizardOptions();
+    // ⚠️ **「配音导出」那一步要独立处理** —— 同上：事件是**按步**触发的 ⇒
+    //    渲染「翻译」那一步时，「配音导出」的 select 根本不在 DOM 里。
+    await this._dubWizardExport();
     const sel = document.querySelector(
       '#wd-wizard-root-qwen3-asr [data-field-id="asr-tr-target"]');
     if (!sel) return;
@@ -5311,7 +5326,8 @@ const Qwen3Asr = {
   },
 
   // ------------------------------------------------------------------ REST
-  async start() {
+  async start(opts) {
+    const o = opts || {};
     // 只有「文件 / 视频」来源走这条路径（实时两种来源各有各的按钮）。
     // 向导走完会直接调 start() —— 那时若当前停在实时来源上，就**切回
     // 文件来源**（向导填的是设备端路径）。
@@ -5321,6 +5337,11 @@ const Qwen3Asr = {
     }
     if (!this._hasSource() || this._starting || this._busy()) return false;
     this._starting = true;
+    // ⚠️⚠️ **「识别跑完 ⇒ 自动生成配音版」的扳机**（2026-12-08，方案 B）
+    //    —— 只有**向导发起**的这一次识别才配自动导出 ⇒ 用户自己后来
+    //    手点的识别**不会**莫名其妙开始导出。
+    //    ⚠️ 放在**所有提前返回之后** ⇒ 识别压根没起来时不该上膛。
+    this._dub.autoExportArmed = !!o.fromWizard && !!this._dub.exportOn;
     // ⚠️ **改完要立刻重画状态行** —— 否则那一行还挂着上一轮的状态
     //    （要等下一帧译文才刷新 ⇒ 中间那几秒是错的）。
     this._trSyncUi();
@@ -6158,9 +6179,25 @@ const Qwen3Asr = {
           opt.textContent = this._trLangLabel(it);
           langSel.appendChild(opt);
         });
-        langSel.value = this._dub.targetLang ||
-          (items[0] ? items[0].id : "");
-        if (langSel.value) this._dub.targetLang = langSel.value;
+        // ⚠️ **默认值优先级**（2026-12-08）：向导里之前选的 > 「实时翻译」
+        //    的目标语言 > 卡片页当前的显示语言 > 列表第一项。
+        //    ⚠️ **「不翻译」不算目标语言** —— 用户明确不翻译时，导出那条链
+        //    **自己**带翻译 ⇒ 导出语言仍要有值（回落卡片页的显示语言）。
+        const ids = items.map((it) => it.id || "");
+        const trWant = (this._tr.wizardTarget && this._tr.wizardTarget !== "off")
+          ? this._tr.wizardTarget : "";
+        let want = this._dub.wizardTarget;
+        if (!want || ids.indexOf(want) < 0) {
+          if (trWant && ids.indexOf(trWant) >= 0) {
+            want = trWant;
+          } else if (ids.indexOf(this._tr.targetLang) >= 0) {
+            want = this._tr.targetLang;
+          } else {
+            want = ids[0] || "";
+          }
+        }
+        langSel.value = want;
+        this._dub.wizardTarget = want;
       } catch (e) {
         console.warn("[qwen3-asr] 向导配音语言拉取失败:", e);
       }
@@ -6201,6 +6238,139 @@ const Qwen3Asr = {
         console.warn("[qwen3-asr] 向导配音音色拉取失败:", e);
       }
     }
+  },
+
+  /**
+   * 本机**能承载 RKNN 模型**的 EP 协卡数量（= 182X 卡数）。
+   *
+   * ⚠️ 口径与宿主一致 —— 「GET /api/compute」的 card_count =
+   *   registry.model_cards() 的长度（**本机**的 EP 协卡；RK3588 自带的
+   *   NPU 不算）⇒ 与「182X 卡」是同一个口径。
+   *
+   * ⚠️ 拿不到（网络错误 / 后端异常）⇒ 返回 0 = **不知道** ⇒ 调用方按
+   *   「不拦」处理（宁可让用户自己选，也不要在正常双卡板上误关功能）。
+   */
+  async _localCardCount() {
+    try {
+      const r = await fetch("/api/compute", { cache: "no-store" });
+      const d = r.ok ? await r.json() : null;
+      const n = Number((d && d.card_count) || 0);
+      return n > 0 ? n : 0;
+    } catch (e) {
+      console.warn("[qwen3-asr] 算力卡数拉取失败:", e);
+      return 0;
+    }
+  },
+
+  /**
+   * 向导第 4 步「配音导出」—— 「是否导出配音」的下拉 + **单卡判定**。
+   *
+   * ⚠️ **跟「实时翻译」的「不翻译」同构**：哨兵值 off = 不导出
+   *    （**默认**）⇒ 不加载语音合成模型；on = 导出 ⇒ finish 阶段
+   *    **额外**加载 TTS 模型。
+   *
+   * ⚠️ **单卡 ⇒ 强制关闭**：配音导出要 ASR + 翻译 + TTS 三个模型
+   *    （合计 ≈ 6.3 GB）⇒ 一张 182X 卡（5 GB）放不下 ⇒ 强制「不导出」
+   *    并提示「该功能需要两张 182X 卡」。
+   */
+  async _dubWizardExport() {
+    const sel = document.querySelector(
+      '#wd-wizard-root-qwen3-asr [data-field-id="asr-dub-export"]');
+    if (!sel) return;          // 不是「配音导出」这一步
+    const voiceSel = document.querySelector(
+      '#wd-wizard-root-qwen3-asr [data-field-id="asr-dub-voice"]');
+    const langSel = document.querySelector(
+      '#wd-wizard-root-qwen3-asr [data-field-id="asr-dub-target"]');
+
+    // 选项就两个（静态表 ⇒ 不用运行时灌）—— 但**默认值**要按单卡判定
+    // 动态定 ⇒ 这里统一重建，保证每次进这一步口径一致。
+    sel.innerHTML = "";
+    const off = document.createElement("option");
+    off.value = "off";
+    off.textContent = "不导出配音";
+    const on = document.createElement("option");
+    on.value = "on";
+    on.textContent = "导出配音";
+    sel.appendChild(off);
+    sel.appendChild(on);
+
+    const cards = await this._localCardCount();
+    const single = (cards === 1);
+
+    // 选谁：向导里之前选的 > 默认「不导出配音」
+    // ⚠️ 默认是「不导出」—— 不选 ⇒ 不加载 1.9 GB 的语音合成模型。
+    let want = (this._dub.wizardExport === "on") ? "on" : "off";
+    if (single) want = "off";      // ⚠️ 单卡 ⇒ 强制关闭
+    sel.value = want;
+    this._dub.wizardExport = want;
+    // ⚠️ **单卡 ⇒ 这个开关直接置灰** —— 配音导出要 ASR + 翻译 + TTS 三个
+    //    模型 ⇒ 一张 182X 卡放不下 ⇒ 用户选了也是白选（finish 阶段会软
+    //    失败）。⇒ 干脆不给选，下面再给一句「需要两张 182X 卡」。
+    sel.disabled = single;
+    sel.title = single ? "该功能需要两张 182X 卡" : "";
+    // ⚠️ **置灰样式** —— 宿主向导的 .wd-wizard-input 把文字色写死了 ⇒
+    //    浏览器默认的「disabled 变灰」被盖掉 ⇒ 用户看不出控件不能动。
+    sel.classList.toggle("asr-wiz-off", single);
+
+    // 音色 / 导出语言下拉：导出关着时置灰（导出开着才有意义）。
+    // ⚠️ **不删选项** —— 置灰仍能读到值（框架的 _captureValues 读的是
+    //    el.value，不看 disabled）⇒ 卡片页的默认音色 / 导出语言不受影响。
+    const setDubFieldsEnabled = (on) => {
+      if (voiceSel) {
+        voiceSel.disabled = !on;
+        voiceSel.title = on ? "" : "先开启「配音导出」再选音色";
+        voiceSel.classList.toggle("asr-wiz-off", !on);
+      }
+      if (langSel) {
+        langSel.disabled = !on;
+        langSel.title = on ? "" : "先开启「配音导出」再选导出语言";
+        langSel.classList.toggle("asr-wiz-off", !on);
+      }
+    };
+    setDubFieldsEnabled(want === "on");
+
+    this._dubWizardNotice(single ? cards : 0);
+
+    // ⚠️ 用户改开关 ⇒ 音色下拉**当场**跟着置灰 / 放开 —— 不然改了要等
+    //    重新进这一步才生效（用户会以为「选了也没用」）。
+    //    ⚠️ 用 onchange（不是 addEventListener）⇒ 换步重建后重新挂一次，
+    //    不会越挂越多。
+    sel.onchange = () => {
+      setDubFieldsEnabled(sel.value === "on");
+    };
+
+    // 派发 change → 框架把值收进 state.values（否则 finish 拿不到）。
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  },
+
+  /**
+   * 向导「配音导出」步的**单卡提示**。
+   *
+   * ⚠️ 复用宿主的 .wd-wizard-single-notice* 样式（宿主给「单卡降级
+   *    提示」写的，语义正好）⇒ 插件里不另造一套颜色。
+   */
+  _dubWizardNotice(cards) {
+    const sel = document.querySelector(
+      '#wd-wizard-root-qwen3-asr [data-field-id="asr-dub-export"]');
+    if (!sel) return;
+    const wrap = sel.closest(".wd-wizard-field") || sel.parentElement;
+    if (!wrap) return;
+    // 换步会重建 body ⇒ 先清掉上一份
+    wrap.querySelectorAll(".asr-wiz-dub-notice").forEach((n) => n.remove());
+    if (!cards) return;
+    const box = document.createElement("div");
+    box.className = "wd-wizard-single-notice wd-wizard-single-notice-block"
+      + " asr-wiz-dub-notice";
+    const title = document.createElement("div");
+    title.className = "wd-wizard-single-notice-title";
+    title.textContent = "配音导出需要两张 182X 卡";
+    box.appendChild(title);
+    const line = document.createElement("div");
+    line.className = "wd-wizard-single-notice-line";
+    line.textContent = "本板只有 " + cards
+      + " 张 182X 计算卡 ⇒ 配音导出已关闭（识别、实时翻译不受影响）。";
+    box.appendChild(line);
+    wrap.appendChild(box);
   },
 
   /**
@@ -7585,6 +7755,10 @@ const Qwen3Asr = {
         //    （两个块里**不再**各写一份。）
         this._setOutcome(`识别完成（${(msg.elapsed_sec || 0).toFixed(2)} s${audio}）`
           + `· 语种 ${msg.language || "未知"}`);
+        // ⚠️⚠️ **识别跑完 ⇒ 自动开始生成配音版**（2026-12-08，方案 B）——
+        //    配音导出与识别**严格互斥**（同一个 ASR 单例 ⇒ 服务端 409）
+        //    ⇒ 导出**只能**在识别结束之后发起。
+        this._dubAutoStart();
         break;
       }
       case "stopped": {
@@ -7826,8 +8000,47 @@ const Qwen3Asr = {
     }
   },
 
-  async _dubStart() {
+  /**
+   * **识别跑完 ⇒ 自动发起配音导出**（2026-12-08，方案 B）。
+   *
+   * ⚠️ **为什么必须等识别结束**：配音导出与识别**严格互斥**（同一个 ASR
+   *    单例 ⇒ 服务端会 409「识别还在跑 ⇒ 配音导出起不来」）⇒ 导出**只能**
+   *    在识别**结束**之后发起。
+   *
+   * ⇒ 走完向导 ⇒ 先跑实时识别（用户看得见字幕）⇒ 识别一结束就自动生成
+   *    配音版（**复用**页面那次识别的句子 ⇒ 不用再识别一遍）。
+   *
+   * ⚠️ **只有向导发起的这一次识别才配自动导出**（``_dub.autoExportArmed``）
+   *    ⇒ 用户自己后来手点的识别**不会**莫名其妙开始导出。
+   */
+  async _dubAutoStart() {
+    if (!this._dub.autoExportArmed) return;
+    if (this._dub.running) return;          // 已经在导了
+    if (!this._dub.exportOn) return;        // 用户中途把它关了
+    if (!this._dubSourcePath() && !this._file) return;   // 没源
+    if (!this._dub.targetLang) return;      // 没语言 ⇒ 起不来
+    // ⚠️ **识别可能还没真闲下来**（`done` 帧与服务端的「空闲」有 ~0.3 s 差）
+    //    ⇒ 等一下再试，别让服务端用 409 挡回来。
+    if (this._asrFileBusy()) {
+      this._dubAutoRetry = (this._dubAutoRetry || 0) + 1;
+      if (this._dubAutoRetry > 20) {        // 最多等 ~30 s
+        this._dub.autoExportArmed = false;
+        this._dubSetStatus("识别还没结束 ⇒ 没自动生成配音版（可以点「生成配音版」自己来）");
+        return;
+      }
+      setTimeout(() => { this._dubAutoStart(); }, 1500);
+      return;
+    }
+    this._dubAutoRetry = 0;
+    this._dubSetStatus("识别完成，正在生成配音版…");
+    await this._dubStart({ auto: true });
+  },
+
+  async _dubStart(opts) {
+    const o = opts || {};
     const $ = (id) => document.getElementById(id);
+    // ⚠️ **手点「生成配音版」⇒ 撤掉自动导出的扳机**（用户自己接管了）。
+    this._dub.autoExportArmed = false;
     // ⚠️ **新一轮导出 ⇒ 提示行让位**（2026-11-27）—— 完成信息现在**统一**
     //    写在「显示模式」上一行 ⇒ 上一轮的「识别完成（…）」不该留着 ⇒
     //    这一行先写「正在生成配音版…」（跑完了再被「配音完成（…）」覆盖）。
@@ -7866,7 +8079,17 @@ const Qwen3Asr = {
       });
       const d = await r.json();
       if (!r.ok) {
-        this._dubSetStatus("起不来：" + (d.detail || d.error || "未知错误"));
+        const detail = String(d.detail || d.error || "未知错误");
+        // ⚠️ **409「配音导出还在跑」= 别的导出已经在跑**（多半是另一个
+        //    标签页已经起过了）⇒ **不是错误** ⇒ 把状态拉回来显示「已在生成」。
+        if (r.status === 409 && detail.indexOf("配音导出还在跑") >= 0) {
+          this._dub.running = true;
+          this._dubSetStatus("已在生成…");
+          this._dubSyncButtons();
+          this._dubPoll();
+          return;
+        }
+        this._dubSetStatus("起不来：" + detail);
         return;
       }
       this._dub.running = true;
@@ -8548,6 +8771,8 @@ window.ImApp_qwen3_asr.preloadExtraModels = async function (opts) {
   const trOn = !!lang && lang !== "off";
   // ⚠️ **同传开着吗**（2026-11-25 新增）—— 向导第 5 步的开关。
   const interpOn = !!o.interp;
+  // ⚠️ **配音导出开着吗**（2026-12-08）—— 向导第 4 步的「是否导出配音」。
+  const dubOn = String(o.dubExport || "").trim() === "on";
   // 没有源就别白加载模型（2.2 GB 的翻译 + 1.9 GB 的语音合成）。
   if (!String(o.source || "").trim()) return { targets: targets, soft: soft };
 
@@ -8555,14 +8780,19 @@ window.ImApp_qwen3_asr.preloadExtraModels = async function (opts) {
   // ⚠️ **同传开着 ⇒ MT 一定要起来** —— 同传**自己**调 MT 翻译，不依赖
   //    「实时翻译」那个开关 ⇒ 即便翻译目标语言选了「不翻译」，同传也要
   //    MT（否则同传没译文可念）。
-  if (trOn || interpOn) {
+  if (trOn || interpOn || dubOn) {
     // 进度条要按 model_id 找实例 ⇒ 先确保知道它（后端 status 里带）
     if (!Qwen3Asr._tr.modelId) await Qwen3Asr._trRefresh();
     const modelId = Qwen3Asr._tr.modelId;
     if (modelId) {
       // 发起加载（**不等**）—— 框架的进度条会并行追踪它
-      Qwen3Asr._trEnablePromise = Qwen3Asr._trStartModel(
-        trOn ? lang : Qwen3Asr._interpTargetLang());
+      // ⚠️ **配音导出也要 MT**（导出 = ASR → 翻译 → TTS）—— 即便「实时
+      //    翻译」选了「不翻译」，导出那条链**自己**要翻译模型。
+      const mtLang = trOn ? lang
+        : (dubOn ? (Qwen3Asr._dub.wizardTarget
+          || Qwen3Asr._dub.targetLang || "zh-CN")
+          : Qwen3Asr._interpTargetLang());
+      Qwen3Asr._trEnablePromise = Qwen3Asr._trStartModel(mtLang);
       Qwen3Asr._trEnablePromise.catch((e) => {
         const msg = (e && (e.message || e)) || "启动失败";
         try {
@@ -8584,19 +8814,32 @@ window.ImApp_qwen3_asr.preloadExtraModels = async function (opts) {
   // ⚠️ **发声链必须独占一张卡**（卡位策略：TTS 与 ASR 同卡会把识别轮
   //    间隔顶到 > 1 s ⇒ 客户端上行队列溢出 ⇒ 丢块）⇒ npu_index 传
   //    **null**，让后端按策略挑一张**没被感知链占用**的卡。
-  if (interpOn) {
+  if (interpOn || dubOn) {
     const ttsId = await Qwen3Asr._interpTtsModelId();
     if (ttsId) {
       targets.push({ model_id: ttsId, npu_index: null });
       // 软失败：TTS 起不来 ⇒ 那一行标 error ⇒ 同传降级为**仅字幕**，
       // 识别与翻译照常。
       soft.push(ttsId + "@null");
-      // ⚠️⚠️ **必须真的把它拉起来** —— 进度条是「按 model_id **等实例
-      //    出现**」的（框架轮询 ``GET /api/compute``）⇒ 只把 model_id
-      //    报上去**不会有人去起它** ⇒ 进度条会一直等到超时。
-      //    ⇒ 这里**发起**（不等）—— 卡位由后端卡位策略决定
-      //    （发声链独占 ⇒ 落一张没被感知链占用的卡）。
-      Qwen3Asr._interpEnsureTts().catch(() => {});
+      // ⚠️⚠️ **单卡 ⇒ 不加载 TTS**（配音导出要 ASR + 翻译 + TTS 三个模型
+      //    ⇒ 一张 182X 卡放不下）—— 宣告软失败 ⇒ 那一行显示
+      //    「启动失败：该功能需要两张 182X 卡」⇒ 向导照常走完（识别不受影响）。
+      const cards = dubOn ? await Qwen3Asr._localCardCount() : 0;
+      if (dubOn && cards === 1) {
+        try {
+          if (window.WizardProgress && window.WizardProgress.notifyFailed) {
+            window.WizardProgress.notifyFailed(
+              ttsId, "该功能需要两张 182X 卡（本板只有 1 张）");
+          }
+        } catch (_) { /* 忽略 */ }
+      } else {
+        // ⚠️⚠️ **必须真的把它拉起来** —— 进度条是「按 model_id **等实例
+        //    出现**」的（框架轮询 ``GET /api/compute``）⇒ 只把 model_id
+        //    报上去**不会有人去起它** ⇒ 进度条会一直等到超时。
+        //    ⇒ 这里**发起**（不等）—— 卡位由后端卡位策略决定
+        //    （发声链独占 ⇒ 落一张没被感知链占用的卡）。
+        Qwen3Asr._interpEnsureTts().catch(() => {});
+      }
     }
   }
 
@@ -8658,7 +8901,18 @@ window.ImApp_qwen3_asr.applyWizardSnapshot = async function (opts) {
     await Qwen3Asr._trEnableForWizard(trTarget);
   }
 
-  // 4.4) **配音导出的音色**（2026-11-26）—— 向导选的音色回填到卡片页
+  // 4.4) **配音导出开不开**（2026-12-08）—— 向导第 4 步的「是否导出配音」。
+  //      「不导出配音」⇒ finish 阶段**不会**额外加载 TTS ⇒ 这里只把
+  //      「导出开着吗」记下来（卡片页拿它显示状态）。
+  const dubExport = String(o.dubExport || "").trim();
+  const dubOn = dubExport === "on";
+  Qwen3Asr._dub.exportOn = dubOn;
+  Qwen3Asr._dub.wizardExport = dubExport || "off";
+  // ⚠️ **说清楚** —— 识别与导出**互斥** ⇒ 导出只能在识别结束后发起
+  //    ⇒ 卡片页要提前告诉用户「会自己开始」，别让他以为没生效。
+  if (dubOn) Qwen3Asr._dubSetStatus("识别跑完后自动生成配音版…");
+
+  // 4.5) **配音导出的音色**（2026-11-26）—— 向导选的音色回填到卡片页
   //      的配音下拉 ⇒ 用户在向导里选一次，功能页里就是现成的。
   const dubVoice = String(o.dubVoice || "").trim();
   if (dubVoice) {
@@ -8667,15 +8921,25 @@ window.ImApp_qwen3_asr.applyWizardSnapshot = async function (opts) {
     const sel = document.getElementById("asr-dub-voice");
     if (sel) sel.value = dubVoice;
   }
-  // 导出语言：向导选的那个语言**同时**作为「显示语言」和「导出语言」的初始值
-  // （卡片页里两者可以再分别改 —— 2026-11-27 起两个下拉**不再同名**）。
-  if (trOn) {
-    Qwen3Asr._dub.targetLang = trTarget;
+  // 4.6) **导出语言**（2026-12-08）—— 向导第 4 步的「导出语言」**优先**；
+  //      没选就跟随「实时翻译」的目标语言（既有行为：向导选的那个语言
+  //      同时作为「显示语言」和「导出语言」的初始值，卡片页里两者可以再
+  //      分别改 —— 2026-11-27 起两个下拉**不再同名**）。
+  //      ⚠️ **导出语言不能为空** —— /dub/start 没语言直接 400。
+  const dubTarget = String(o.dubTarget || "").trim();
+  const trLang = trOn ? trTarget : "";
+  const dubLang = dubOn ? (dubTarget || trLang) : trLang;
+  if (dubLang) {
+    Qwen3Asr._dub.targetLang = dubLang;
     const dsel = document.getElementById("asr-dub-target");
-    if (dsel) dsel.value = trTarget;
+    if (dsel) dsel.value = dubLang;
+  } else if (dubOn && !Qwen3Asr._dub.targetLang) {
+    Qwen3Asr._dub.targetLang = "zh-CN";
+    const dsel = document.getElementById("asr-dub-target");
+    if (dsel) dsel.value = "zh-CN";
   }
 
-  // 4.5) 同传的参数 —— **先设好，等识别起来之后再起引擎**。
+  // 4.7) 同传的参数 —— **先设好，等识别起来之后再起引擎**。
   if (interpOn) {
     const vw = String(o.interpVoice || "").trim();
     if (vw) {
@@ -8704,7 +8968,8 @@ window.ImApp_qwen3_asr.applyWizardSnapshot = async function (opts) {
       label: "开始识别",
       probe: () => Qwen3Asr._probeCap(),
       start: async () => {
-        const ok = await Qwen3Asr.start();
+        // ⚠️ **fromWizard** ⇒ 识别跑完后**自动**生成配音版（方案 B）。
+        const ok = await Qwen3Asr.start({ fromWizard: true });
         if (!ok) throw new Error("start_failed:识别请求没被接受");
       },
       // 能力就绪 = 有 model_id（模型在 registry 里且会话建好了）
@@ -8713,7 +8978,7 @@ window.ImApp_qwen3_asr.applyWizardSnapshot = async function (opts) {
       isStarted: (s) => !!(s && (s.busy || (s.round_count || 0) > 0)),
     });
   } else {
-    const ok = await Qwen3Asr.start();
+    const ok = await Qwen3Asr.start({ fromWizard: true });
     if (!ok) throw new Error("WizardSnapshotError:start_failed:识别请求没被接受");
   }
 
@@ -8744,6 +9009,15 @@ window.addEventListener("wizard:field-change", (ev) => {
   //    也必须记下来，否则「不翻译」会被卡片当前状态盖掉。
   const v = vals["asr-tr-target"];
   if (v !== undefined) Qwen3Asr._tr.wizardTarget = v;
+
+  // ⚠️ **配音导出的开关**（2026-12-08）—— "off"（不导出）也必须记下来，
+  //    否则「不导出」会被卡片当前状态盖掉。
+  const dv = vals["asr-dub-export"];
+  if (dv !== undefined) Qwen3Asr._dub.wizardExport = String(dv || "");
+  // ⚠️ **导出语言**（2026-12-08）—— 换步会重建 body ⇒ 不记下来的话，
+  //    用户在向导里选的导出语言会被无声地冲回默认值。
+  const dtl = vals["asr-dub-target"];
+  if (dtl !== undefined) Qwen3Asr._dub.wizardTarget = String(dtl || "");
 
   // ---- 同传那一步的选择（2026-11-25）----
   // ⚠️ **换步会重建 body** ⇒ select 会被清空 ⇒ 不记下来的话，

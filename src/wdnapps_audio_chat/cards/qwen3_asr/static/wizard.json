@@ -39,6 +39,19 @@
       ] },
     { "id": "dub", "title": "配音导出（可选）", "kind": "form",
       "fields": [
+        { "id": "asr-dub-export", "ui_key": "dubExport",
+          "label": "是否导出配音（选「导出配音」会额外加载语音合成模型，识别跑完后自动生成配音版；该功能需要两张 182X 卡）",
+          "summary_label": "配音导出",
+          "type": "select",
+          "options": [
+            { "value": "off", "label": "不导出配音", "selected": true },
+            { "value": "on", "label": "导出配音" }
+          ] },
+        { "id": "asr-dub-target", "ui_key": "dubTarget",
+          "label": "导出语言（配音产物的语言；只列语音合成能出声的语言。默认跟随「实时翻译」的目标语言）",
+          "summary_label": "导出语言",
+          "type": "select",
+          "options": [] },
         { "id": "asr-dub-voice", "ui_key": "dubVoice",
           "label": "配音音色（生成配音版时用；本板只有参考音色能出声）",
           "summary_label": "配音音色",

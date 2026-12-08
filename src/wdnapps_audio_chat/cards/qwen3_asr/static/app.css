@@ -970,3 +970,12 @@
   background: rgba(255, 255, 255, 0.75);
   padding: 0 4px;
 }
+
+/* ---- 向导「配音导出」步：置灰的控件 ----
+   ⚠️ 宿主向导的 ``.wd-wizard-input`` 把文字颜色写死（#111827）⇒ 浏览器
+   默认的「disabled 变灰」被盖掉 ⇒ 用户看不出这个控件现在不能动。
+   ⇒ 卡片自己加一个 class 置灰（不碰宿主的样式表）。 */
+.asr-wiz-off {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
