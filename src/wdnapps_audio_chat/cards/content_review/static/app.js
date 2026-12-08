@@ -58,6 +58,8 @@
     _items: [],
     _imageB64: "",
     _imageName: "",
+    /** 最近一次审查失败的原因（向导要靠它报错，别让失败静默过去）。 */
+    _lastError: "",
     /**
      * 当前选中的决策模型 id（空 = 还没拉到列表，先用后端的默认）。
      *
@@ -364,23 +366,34 @@
     // ------------------------------------------------------------------ //
     // 审查
     // ------------------------------------------------------------------ //
+    /**
+     * 跑一次审查。
+     *
+     * ⚠️ **返回 true/false** —— 向导（applyWizardSnapshot）走完最后一步时要
+     * 知道这次审查到底跑没跑成功：失败不能「静默成功」（向导显示完成、
+     * 功能页却什么都没跑 ⇒ 用户只能猜）。
+     */
     async run() {
-      if (this._busy) return;
+      if (this._busy) return false;
+      this._lastError = "";
       const items = this._items
         .map((i) => ({ name: (i.name || "").trim(), description: (i.description || "").trim() }))
         .filter((i) => i.name);
       if (!items.length) {
         this.setRunNote("请至少填写一个维度名", "error");
-        return;
+        this._lastError = "没有可用的审查维度";
+        return false;
       }
       if (items.length > MAX_ITEMS) {
         this.setRunNote("最多 " + MAX_ITEMS + " 项（模型上限）", "error");
-        return;
+        this._lastError = "审查维度超过 " + MAX_ITEMS + " 项";
+        return false;
       }
       const text = ($("cr-text") && $("cr-text").value || "").trim();
       if (!text && !this._imageB64) {
         this.setRunNote("请输入待审查的文字，或选择一张图片", "error");
-        return;
+        this._lastError = "没有待审查的文字或图片";
+        return false;
       }
 
       this._busy = true;
@@ -426,7 +439,9 @@
         }
         // ---- 推理性能：总耗时 + tokens/s（数字都是后端算好的） ----
         renderPerf($("cr-perf"), data);
+        return true;
       } catch (err) {
+        this._lastError = errText(err);
         this.setRunNote(errText(err), "error");
         if (badge) { badge.textContent = "失败"; badge.dataset.state = "error"; }
         if (resultBadge) {
@@ -434,6 +449,7 @@
           resultBadge.dataset.state = "error";
         }
         clearPerf($("cr-perf"));
+        return false;
       } finally {
         this._busy = false;
         if (btn) btn.disabled = false;
@@ -597,6 +613,192 @@
       note.dataset.kind = kind || "";
     },
   };
+
+  // ------------------------------------------------------------------ //
+  // 向导（wizard）
+  //
+  // 框架只负责发事件、**不认识任何卡片字段**（见 core/wizard/state.js 的
+  // 「字段渲染完 → 通知卡片」注释）⇒ 卡片自己往向导里塞东西：
+  //
+  //   · 「审查维度」步 —— **只读**地显示功能页当前的维度列表。维度是在
+  //     功能页维护的（可增删），向导里**不可配、只能看**。框架没有
+  //     「只读列表」这种字段类型 ⇒ wizard.json 里这一步是个**空表单步**，
+  //     列表由卡片在 ``wizard:step-rendered`` 里注入。
+  //   · 「待审查内容」步 —— 文字（textarea）+ 图片（image 字段）是框架
+  //     原生字段，走通用路径（``_captureValues`` → ``opts.text`` /
+  //     ``opts.image``）。
+  //   · 「完成配置」步 —— 补一行「审查维度」摘要（框架的摘要只认字段值，
+  //     维度不是字段 ⇒ 框架不会自己写）。
+  // ------------------------------------------------------------------ //
+  const WIZARD_APP_ID = "content-review";
+
+  /** 向导容器（框架注入的 DOM，id = wd-wizard-root-<cardId>）。 */
+  function wizardRoot() {
+    return document.getElementById("wd-wizard-root-" + WIZARD_APP_ID);
+  }
+
+  function wizardBody() {
+    const root = wizardRoot();
+    if (root && typeof root.querySelector === "function") {
+      const b = root.querySelector("#wd-wizard-body");
+      if (b) return b;
+    }
+    return document.getElementById("wd-wizard-body");
+  }
+
+  /** 功能页当前的维度列表（向导里只读显示它）。 */
+  function currentItems() {
+    if (ContentReview._items && ContentReview._items.length) return ContentReview._items;
+    const loaded = loadItems();
+    ContentReview._items = loaded.items;
+    return ContentReview._items || [];
+  }
+
+  /**
+   * 向导「审查维度」步 —— 只读列表。
+   *
+   * ⚠️ **只读**：这里不放任何输入框 / 按钮 —— 维度在功能页增删，向导里
+   * 只能看。放可编辑控件的话，用户会以为在向导里改的能生效（实际改的
+   * 是功能页那份，改完就丢）。
+   */
+  function renderWizardDimensions() {
+    const body = wizardBody();
+    if (!body) return;
+    // 切步会重建 body ⇒ 同一页可能重渲染 ⇒ 先清掉上一份
+    if (typeof body.querySelectorAll === "function") {
+      body.querySelectorAll(".cr-wiz-dims").forEach((n) => {
+        if (n && typeof n.remove === "function") n.remove();
+      });
+    }
+    const items = currentItems();
+    const wrap = document.createElement("div");
+    wrap.className = "cr-wiz-dims";
+    wrap.id = "cr-wiz-dims";
+    // ⚠️ **translate="no"** —— 维度名是**数据**（直接进模型 prompt），
+    // 不是界面文案。框架的 translate.js 会把中文文本节点当界面文案翻一遍
+    // ⇒ 界面语言是英语时维度名被翻掉，用户对不上自己在功能页写的维度。
+    wrap.setAttribute("translate", "no");
+
+    const head = document.createElement("div");
+    head.className = "cr-wiz-dims-head";
+    const cnt = document.createElement("span");
+    cnt.className = "cr-wiz-dims-count";
+    cnt.textContent = items.length + " 项";
+    head.appendChild(cnt);
+    const hint = document.createElement("span");
+    hint.className = "cr-wiz-dims-hint";
+    hint.textContent = "维度在功能页维护 —— 向导里只读，不能改";
+    head.appendChild(hint);
+    wrap.appendChild(head);
+
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "cr-wiz-dims-empty";
+      empty.textContent =
+        "功能页还没有审查维度 —— 回到功能页「审查维度」里添加，否则审查跑不起来。";
+      wrap.appendChild(empty);
+    } else {
+      const list = document.createElement("div");
+      list.className = "cr-wiz-dims-list";
+      items.forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "cr-wiz-dims-item";
+        const nm = document.createElement("span");
+        nm.className = "cr-wiz-dims-name";
+        nm.textContent = it.name || "（未命名）";
+        row.appendChild(nm);
+        if (it.description) {
+          const ds = document.createElement("span");
+          ds.className = "cr-wiz-dims-desc";
+          ds.textContent = it.description;
+          row.appendChild(ds);
+        }
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+    }
+    body.appendChild(wrap);
+  }
+
+  /** 向导「完成配置」步 —— 补一行「审查维度」摘要。 */
+  function renderWizardFinishSummary() {
+    const body = wizardBody();
+    if (!body) return;
+    const items = currentItems();
+    const row = document.createElement("div");
+    row.className = "wd-wizard-summary-row";
+    row.id = "cr-wiz-summary-dims";
+    const k = document.createElement("span");
+    k.textContent = "审查维度:";
+    const v = document.createElement("span");
+    v.className = "wd-wizard-summary-val";
+    v.textContent = items.length + " 项（只读 · 来自功能页）";
+    row.appendChild(k);
+    row.appendChild(v);
+    let summary = null;
+    if (typeof body.querySelector === "function") {
+      summary = body.querySelector(".wd-wizard-summary");
+    }
+    if (summary) summary.appendChild(row);
+    else body.appendChild(row);
+  }
+
+  /**
+   * 把向导里选的图片（data URL）灌进功能页的「待审查内容」。
+   *
+   * ⚠️ 向导的图片字段给的是**原始 data URL**（可能几 MB 的 PNG/WebP），
+   * 而功能页那张图是**缩到 1280 长边的 JPEG** ⇒ 这里补一次同样的缩放，
+   * 免得把原图直接塞给后端（后端上限 8 MB，模型只看 384×384）。
+   * 缩放失败（非浏览器环境 / 解码失败）就用原图 —— 后端 cv2 能解
+   * PNG/JPEG/WebP。
+   */
+  async function setImageFromDataUrl(dataUrl) {
+    const s = String(dataUrl || "");
+    const m = /^data:[^;,]*;base64,(.*)$/s.exec(s);
+    if (!m) return false;
+    const raw = m[1];
+    let b64 = raw;
+    try {
+      b64 = await shrinkToJpegBase64(s);
+    } catch (_) {
+      b64 = raw;
+    }
+    ContentReview._imageB64 = b64;
+    ContentReview._imageName = "向导选择的图片";
+    const preview = document.getElementById("cr-image-preview");
+    if (preview) {
+      preview.src = s;
+      preview.hidden = false;
+    }
+    const clear = document.getElementById("cr-image-clear");
+    if (clear) clear.hidden = false;
+    const hint = document.getElementById("cr-image-hint");
+    if (hint) hint.textContent = "已从向导带入图片";
+    return true;
+  }
+
+  /** data URL → 缩到 MAX_IMAGE_EDGE 的 JPEG base64（与功能页同一口径）。 */
+  function shrinkToJpegBase64(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("图片解码失败"));
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL("image/jpeg", JPEG_QUALITY).split(",")[1]);
+        } catch (e) {
+          reject(e);
+        }
+      };
+      img.src = dataUrl;
+    });
+  }
 
   // ------------------------------------------------------------------ //
   // 小工具
@@ -808,26 +1010,77 @@
   // dukpy 真跑 app.js 时要能调 ``run()``，好断言「结果卡徽章会跟着走」）。
   // 框架只用 ``applyWizardSnapshot``，不会遍历这个命名空间里的其它属性。
   window.ImApp_content_review.app = ContentReview;
-  window.ImApp_content_review.applyWizardSnapshot = async function () {
+  window.ImApp_content_review.applyWizardSnapshot = async function (opts) {
+    opts = opts || {};
     try {
+      // ---- 1. 向导里填的「待审查内容」搬回功能页 ----
+      //
+      // 向导的「待审查内容」是**功能页那两个输入框的镜像**（文字 + 图片）
+      // ⇒ 走完向导，内容直接落在功能页上，用户不用再抄一遍。
+      let hasContent = false;
+      if (opts.text) {
+        const ta = document.getElementById("cr-text");
+        if (ta) {
+          ta.value = String(opts.text);
+          hasContent = true;
+        }
+      }
+      if (opts.image) {
+        const ok = await setImageFromDataUrl(String(opts.image));
+        hasContent = hasContent || ok;
+      }
+
+      // ---- 2. 决策模型：能认领就认领，否则起一个 ----
+      //
       // ⚠️ **向导可能刚启了另一个型号**（向导按 wizard.json 的候选列表挑
       // 「第一个已装的」，未必是用户在下拉里选的那个）⇒ 先认下来：哪个决策
       // 模型正在跑就用哪个，**不要**再起一个 —— 两个型号各占一份显存，
       // 用户以为只开了一个。
       const st = await ContentReview.refresh();
       const running = ((st && st.models) || []).find((m) => m.running);
+      let enabled = false;
       if (running) {
         ContentReview._modelId = running.id;
         saveModelId(running.id);
         ContentReview.render(st);
-        return { enabled: true, model_id: running.id };
+        enabled = true;
+      } else {
+        // 一个都没跑 ⇒ 起用户选的那个（没选过就是默认）。
+        const out = await ContentReview.enable();
+        enabled = !!(out && out.enabled);
       }
-      // 一个都没跑 ⇒ 起用户选的那个（没选过就是默认）。
-      const out = await ContentReview.enable();
-      return { enabled: !!(out && out.enabled) };
+      if (!enabled) throw new Error("启用决策模型失败");
+
+      // ---- 3. 填了内容 ⇒ 直接跑一次审查（向导走完就有结果）----
+      //
+      // ⚠️ **失败要抛出去** —— 向导显示「完成配置」、功能页却什么都没跑，
+      // 用户只能猜（这正是 wizard-start.js 当初要治的病）。
+      let reviewed = false;
+      if (hasContent) {
+        const ok = await ContentReview.run();
+        if (!ok) {
+          throw new Error("审查没跑成功 —— "
+            + (ContentReview._lastError || "看功能页提示"));
+        }
+        reviewed = true;
+      }
+      return { enabled: true, reviewed: reviewed };
     } catch (err) {
-      throw new Error("start_failed:启用决策模型失败 —— " + errText(err));
+      throw new Error("start_failed:" + errText(err));
     }
   };
+
+  // 向导：框架渲染完一步就发这个事件 ⇒ 卡片往自己的步骤里塞东西。
+  // ⚠️ 必须监听 window：框架是 window.dispatchEvent(...)，事件路径只有
+  // [window] —— 挂在 document 上的监听器永远收不到。
+  window.addEventListener("wizard:step-rendered", (ev) => {
+    const d = ev && ev.detail;
+    if (!d || d.appId !== WIZARD_APP_ID) return;
+    if (d.stepId === "dims") {
+      renderWizardDimensions();
+    } else if (d.stepId === "finish") {
+      renderWizardFinishSummary();
+    }
+  });
 
 })();

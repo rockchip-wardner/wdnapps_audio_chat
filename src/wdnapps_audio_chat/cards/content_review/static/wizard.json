@@ -11,7 +11,21 @@
   "open_source_button": "",
   "start_buttons": [],
   "steps": [
-    { "id": "env",    "title": "运行环境检查", "kind": "env_check" },
-    { "id": "finish", "title": "完成配置",     "kind": "finish" }
+    { "id": "env",     "title": "运行环境检查", "kind": "env_check" },
+    { "id": "dims",    "title": "审查维度",     "kind": "form", "fields": [] },
+    { "id": "content", "title": "待审查内容",   "kind": "form",
+      "fields": [
+        { "id": "cr-review-text", "ui_key": "text", "type": "textarea",
+          "label": "待审查的文字（可留空 —— 只给图也行）",
+          "summary_label": "待审查文字",
+          "placeholder": "输入待审查的文字" },
+        { "id": "cr-review-image", "ui_key": "image", "type": "image",
+          "label": "待审查的图片（可留空 —— 纯文字也能审查）",
+          "summary_label": "待审查图片",
+          "accept": "image/png,image/jpeg,image/webp",
+          "max_bytes": 8388608 }
+      ]
+    },
+    { "id": "finish",  "title": "完成配置",     "kind": "finish" }
   ]
 }

@@ -217,6 +217,13 @@
   display: block;
 }
 
+/* ⚠️ **`hidden` 属性必须赢过上面的 `display:block`** —— 模板里预览图是
+   `<img hidden>`（没选图就不该占位），但 `display:block` 的优先级高于
+   UA 样式表的 `[hidden]{display:none}` ⇒ 没选图时浏览器照样画一个
+   **破图图标 + alt 文字**，看着像出了错（2026-12-08 实测截图）。
+   ⇒ 显式补一条 `[hidden]` 规则把显示关掉。 */
+.cr-image-preview[hidden] { display: none; }
+
 .cr-run-row {
   display: flex;
   align-items: center;
@@ -447,4 +454,74 @@
 #page-content-review #cr-result-badge[data-state="busy"] {
   background: #fef3c7;
   color: #92400e;
+}
+
+/* ------------------------------------------------------------------ *
+ * 向导里的「审查维度」（**只读**）
+ *
+ * ⚠️ **必须限定在 #wd-wizard-root-content-review 作用域内** ——
+ * 所有卡片的 app.css 都拼进同一个页面，不限定就会改到别的卡。
+ * （向导 DOM 在 page section 之外 ⇒ 不能用 #page-content-review 前缀。）
+ * ------------------------------------------------------------------ */
+#wd-wizard-root-content-review .cr-wiz-dims {
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 8px;
+  background: #fff;
+  padding: 10px 12px;
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-count {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #111827;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 999px;
+  background: #f9fafb;
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-hint {
+  font-size: 0.78rem;
+  color: var(--muted, #6b7280);
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 6px 10px;
+}
+
+/* 一项 = 维度名 + 说明（说明可省） */
+#wd-wizard-root-content-review .cr-wiz-dims-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 6px;
+  background: #f9fafb;
+  font-size: 0.82rem;
+  color: #111827;
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-name { font-weight: 600; }
+
+#wd-wizard-root-content-review .cr-wiz-dims-desc {
+  color: var(--muted, #6b7280);
+  font-size: 0.78rem;
+}
+
+#wd-wizard-root-content-review .cr-wiz-dims-empty {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #b45309;
 }
