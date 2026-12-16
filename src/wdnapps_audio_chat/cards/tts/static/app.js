@@ -25,6 +25,30 @@ const VOICE_LABELS = {
   ono_anna: "Ono Anna · 日文女声",
   sohee: "Sohee · 韩文女声",
 };
+// Higgs Audio v3 官方 21 个情绪标签（官方 PROMPTING.md / tokenizer 顺序）。
+const HIGGS_EMOTION_LABELS = {
+  elation: "欣喜",
+  amusement: "愉悦",
+  enthusiasm: "热情",
+  determination: "坚定",
+  pride: "自豪",
+  contentment: "满足",
+  affection: "喜爱",
+  relief: "释然",
+  contemplation: "沉思",
+  confusion: "困惑",
+  surprise: "惊讶",
+  awe: "敬畏",
+  longing: "渴望",
+  arousal: "激动",
+  anger: "愤怒",
+  fear: "恐惧",
+  disgust: "厌恶",
+  bitterness: "苦涩",
+  sadness: "悲伤",
+  shame: "羞愧",
+  helplessness: "无助",
+};
 const LANGUAGE_LABELS = {
   auto: "auto（模型自动判断）",
   chinese: "中文",
@@ -54,6 +78,9 @@ const TTS = {
   _catalogPromise: null, // 清单请求的 promise（向导可能在清单到达前就挂载）
   _wizardVoice: "",    // 向导里选中的音色（换步重建 select 后要还原）
   _droppedFile: null,  // 拖放区收下的 File（PC 上的文件）
+  _models: [],         // 本机可用的 TTS 模型（/api/tts/models）
+  _modelId: "",        // 当前选中的模型 id
+  _emotion: "",        // Higgs 当前选中情绪 id（"" = 无情绪）
 
   init() {
     if (this.initialized) return;
@@ -67,7 +94,12 @@ const TTS = {
     const startBtn = document.getElementById("tts-start");
     const stopBtn = document.getElementById("tts-stop");
     const audioEl = document.getElementById("tts-audio");
+    const modelEl = document.getElementById("tts-model");
 
+    if (modelEl) modelEl.addEventListener("change", () => {
+      this._modelId = modelEl.value || "";
+      this._applyModelMode();
+    });
     if (voiceEl) voiceEl.addEventListener("change", () => {
       this._updateVoiceHint();
       this._updatePreviewButton();
@@ -77,7 +109,17 @@ const TTS = {
     if (previewBtn) {
       previewBtn.addEventListener("click", () => { this.previewVoice(); });
     }
+    // Higgs 情绪下拉
+    const emotionEl = document.getElementById("tts-emotion");
+    if (emotionEl) {
+      emotionEl.addEventListener("change", () => {
+        this.selectEmotion(emotionEl.value || "");
+      });
+    }
+    this.selectEmotion(this._emotion || "");
     this._catalogPromise = this.loadCatalog();
+    // 模型清单与音色清单**并行**拉 —— 两者互不依赖。
+    this.loadModels();
 
     if (volEl && volValEl) {
       volEl.addEventListener("input", () => {
@@ -228,6 +270,182 @@ const TTS = {
   },
 
   // ------------------------------------------------------------------ //
+  // TTS 模型清单（2026-12-07 加）—— 清单来自 /api/tts/models，后端按
+  // worker manifest 生成 ⇒ 装了就有，没装就没有，前端不写死。
+  // ------------------------------------------------------------------ //
+  async loadModels() {
+    try {
+      const r = await fetch(API_PREFIX + "/tts/models");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json() || {};
+      this._fillModels(data.models || []);
+    } catch (err) {
+      const hintEl = document.getElementById("tts-model-hint");
+      if (hintEl) {
+        hintEl.textContent = "TTS 模型清单加载失败: " + err.message;
+        hintEl.style.color = "#dc2626";
+      }
+    }
+  },
+
+  _fillModels(models) {
+    const el = document.getElementById("tts-model");
+    if (!el) return;
+    const list = models || [];
+    const prev = this._modelId || el.value || "";
+    const sameIds = (this._models || []).map((m) => m.id).join(",")
+                 === list.map((m) => m.id).join(",");
+    this._models = list;
+    if (!sameIds) {
+      el.innerHTML = "";
+      list.forEach((m) => {
+        const o = document.createElement("option");
+        o.value = m.id;
+        el.appendChild(o);
+      });
+    }
+    // 刷新「已启用 / 未启用」后缀 —— **不重建** option ⇒ 用户正开着下拉时
+    // 不会被能力轮询弹回去。
+    list.forEach((m) => {
+      const opt = Array.prototype.find.call(el.options, (o) => o.value === m.id);
+      if (!opt) return;
+      opt.textContent = m.running ? (m.label || m.id)
+                                 : ((m.label || m.id) + "（未启用）");
+      opt.dataset.running = m.running ? "1" : "0";
+    });
+    const ids = list.map((m) => m.id);
+    // 选谁：之前选的 > 第一个**已启用**的 > 列表第一个。
+    const want = ids.indexOf(prev) >= 0 ? prev
+      : (ids.find((id) => {
+            const m = list.find((x) => x.id === id);
+            return m && m.running;
+          }) || ids[0] || "");
+    if (want) el.value = want;
+    this._modelId = el.value || "";
+    this._applyModelMode();
+  },
+
+  _selectedModel() {
+    const el = document.getElementById("tts-model");
+    const id = this._modelId || (el ? el.value : "") || "";
+    return (this._models || []).find((m) => m.id === id) || null;
+  },
+
+  // Higgs Audio v3：固定 6 个参考音色 + 克隆音色。
+  _isHiggsMode() {
+    const m = this._selectedModel();
+    return !!(m && m.kind === "higgs_tts");
+  },
+
+  // 当前模型能用的音色清单：Higgs = kind="ref" 的 6 个参考音色 + 克隆音色。
+  _voiceListForMode(voices) {
+    const list = voices || [];
+    if (this._isHiggsMode()) {
+      const refs = list.filter((v) => v.kind === "ref");
+      const clones = (this._higgsVoices || [])
+        .filter((v) => v.kind === "clone" && v.status === "ready");
+      return refs.concat(clones);
+    }
+    return list;
+  },
+
+  _uploadBtnLabel() {
+    return this._isHiggsMode() ? "上传并保存" : "上传并提取";
+  },
+
+  _applyCloneCopy(isHiggs) {
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    const chip5 = document.getElementById("tts-clone-chip-5");
+    if (isHiggs) {
+      setText("tts-clone-hero-desc",
+        "录音或上传一段人声，系统会自动选取最清晰的连续片段并保存为 Higgs 参考音频（24 kHz / 单声道 float32），之后就能用这个音色合成语音。");
+      setText("tts-clone-chip-2", "1–60 秒");
+      setText("tts-clone-chip-3", "自动选取最清晰连续片段");
+      if (chip5) chip5.classList.remove("hidden");
+      setText("tts-rec-tip",
+        "请用平常的语气朗读下面这段话，说满 4 秒以上（可选 10 秒参考长度），不要刻意压低或者提高声音。");
+      setText("tts-rec-script", "今天天气不错，我正在读一段用来做音色克隆参考的录音。");
+      setText("tts-voice-drop-hint", "松手后自动填音色名，点「上传并保存」");
+      setText("tts-clone-subhead", "已保存的克隆音色");
+    } else {
+      setText("tts-clone-hero-desc",
+        "录音或上传一段人声，系统会在板端用 NPU 现场提取音色特征（2048 维），之后就能用这个音色合成语音。");
+      setText("tts-clone-chip-2", "1–30 秒");
+      setText("tts-clone-chip-3", "仅前 5 秒参与提取");
+      if (chip5) chip5.classList.add("hidden");
+      setText("tts-rec-tip",
+        "请用平常的语气朗读下面这段话，说满 5 秒以上，不要刻意压低或者提高声音。");
+      setText("tts-rec-script", "今天天气不错，我正在读一段用来提取音色特征的文字。");
+      setText("tts-voice-drop-hint",
+        "松手后自动填音色名，点「" + this._uploadBtnLabel() + "」");
+      setText("tts-clone-subhead", "已提取的音色");
+    }
+  },
+
+  selectEmotion(id) {
+    const val = (id && Object.prototype.hasOwnProperty.call(HIGGS_EMOTION_LABELS, id))
+      ? id : "";
+    this._emotion = val;
+    const sel = document.getElementById("tts-emotion");
+    if (sel && sel.value !== val) sel.value = val;
+  },
+
+  _selectedEmotion() {
+    return this._emotion || "";
+  },
+
+  _applyModelMode() {
+    const m = this._selectedModel();
+    const voiceField = document.getElementById("tts-voice-field");
+    const langField = document.getElementById("tts-language-field");
+    const cloneSection = document.getElementById("tts-clone-section");
+    const recCard = document.getElementById("tts-voice-recorder");
+    const cloneOptions = document.getElementById("tts-higgs-clone-options");
+    const emotionField = document.getElementById("tts-emotion-field");
+    const licenseNotice = document.getElementById("tts-higgs-license-notice");
+    const upBtn = document.getElementById("tts-voice-upload-btn");
+    const hintEl = document.getElementById("tts-model-hint");
+    const voiceHintEl = document.getElementById("tts-voice-hint");
+    const isHiggs = this._isHiggsMode();
+    const modeKey = m ? m.id : "";
+    if (this._voiceModeKey !== modeKey) {
+      this._voiceModeKey = modeKey;
+      if (this._voices) this._fillVoices(this._voices);
+    }
+    if (upBtn) upBtn.textContent = this._uploadBtnLabel();
+    if (cloneOptions) cloneOptions.classList.toggle("hidden", !isHiggs);
+    if (emotionField) emotionField.classList.toggle("hidden", !isHiggs);
+    if (licenseNotice) licenseNotice.classList.toggle("hidden", !isHiggs);
+    this._applyCloneCopy(isHiggs);
+    if (!m) {
+      if (voiceField) voiceField.classList.remove("hidden");
+      if (langField) langField.classList.remove("hidden");
+      if (cloneSection) cloneSection.classList.remove("hidden");
+      if (recCard) recCard.classList.remove("hidden");
+      if (cloneOptions) cloneOptions.classList.add("hidden");
+      if (hintEl) { hintEl.textContent = ""; hintEl.style.color = ""; }
+      return;
+    }
+    if (voiceField) voiceField.classList.remove("hidden");
+    if (langField) langField.classList.toggle("hidden", m.language_preset === false);
+    if (cloneSection) cloneSection.classList.remove("hidden");
+    if (recCard) recCard.classList.remove("hidden");
+    this._renderUserVoices(this._voices || []);
+    if (voiceHintEl) this._updateVoiceHint();
+    if (!hintEl) return;
+    if (!m.running) {
+      hintEl.textContent = `「${m.label || m.id}」未启用：请到「算力配置」页启用后再生成。`;
+      hintEl.style.color = "#dc2626";
+    } else {
+      hintEl.textContent = "";
+      hintEl.style.color = "";
+    }
+  },
+
+  // ------------------------------------------------------------------ //
   // 音色 / 语种清单
   // ------------------------------------------------------------------ //
   async loadCatalog() {
@@ -240,6 +458,7 @@ const TTS = {
       this._fillVoices(voices);
       this._fillLanguages(data.languages || []);
       this._updateVoiceHint();
+      await this.loadHiggsCatalog();
     } catch (err) {
       // 清单拿不到 → 下拉留空,后端回落到默认参考音色,功能不瘫。
       const hintEl = document.getElementById("tts-voice-hint");
@@ -250,12 +469,14 @@ const TTS = {
   _fillVoices(voices) {
     const el = document.getElementById("tts-voice");
     // 记下所有音色 id —— 自动填名时要躲开它们（重名后端只报 409）。
-    this._voiceIds = new Set((voices || []).map((v) => v.id));
+    const allIds = (voices || []).map((v) => v.id)
+      .concat((this._higgsVoices || []).map((v) => v.id));
+    this._voiceIds = new Set(allIds);
     if (!el) return;
     // 重填清单前先记住当前选择 —— 上传/删除音色后要重拉清单，
     // 不保留的话用户刚选好的音色会被无声地冲回第一项。
     const prev = el.value;
-    this._appendVoiceOptions(el, voices);
+    this._appendVoiceOptions(el, this._voiceListForMode(voices));
     if (prev) {
       const opt = Array.prototype.find.call(el.options, (o) => o.value === prev);
       if (opt) opt.selected = true;
@@ -264,18 +485,20 @@ const TTS = {
     this._renderUserVoices(voices);
   },
 
-  // 音色分三组渲染（应用页的下拉、向导页的下拉共用一份）。
-  // kind: "ref" = 内嵌参考音色, "builtin" = 模型自带的内置音色,
-  // "user" = 用户上传参考音频现场提取的音色。
+  // 音色分四组渲染（应用页的下拉、向导页的下拉共用一份）。
+  // kind: "ref" = 内嵌参考音色, "clone" = Higgs 克隆音色,
+  // "builtin" = 模型自带的内置音色, "user" = 用户上传参考音频现场提取的音色。
   _voiceGroups(voices) {
-    const ref = [], builtin = [], user = [];
+    const ref = [], clone = [], builtin = [], user = [];
     (voices || []).forEach((v) => {
       if (v.kind === "ref") ref.push(v);
+      else if (v.kind === "clone") clone.push(v);
       else if (v.kind === "user") user.push(v);
       else builtin.push(v);
     });
     return [
       ["默认音色", ref],
+      ["克隆音色", clone],
       ["内置音色（模型自带）", builtin],
       ["我的音色", user],
     ];
@@ -354,13 +577,18 @@ const TTS = {
     const listEl = document.getElementById("tts-user-voices-list");
     const countEl = document.getElementById("tts-user-voices-count");
     if (!listEl) return;
-    const users = (voices || []).filter((v) => v.kind === "user");
+    const isHiggs = this._isHiggsMode();
+    const users = isHiggs
+      ? (this._higgsVoices || []).filter((v) => v.kind === "clone" && v.status === "ready")
+      : (voices || []).filter((v) => v.kind === "user");
     if (countEl) countEl.textContent = users.length + " 个";
     listEl.innerHTML = "";
     if (!users.length) {
       const li = document.createElement("li");
       li.className = "vd-event-empty";
-      li.textContent = "还没有上传音色。上传一段人声参考音频，系统会在板端现场提取音色特征。";
+      li.textContent = isHiggs
+        ? "还没有 Higgs 克隆音色。上传或录制一段 1~60 秒的人声参考音频，系统会自动截取最清晰的连续片段并保存为 24 kHz 参考音频。"
+        : "还没有上传音色。上传一段人声参考音频，系统会在板端现场提取音色特征。";
       listEl.appendChild(li);
       return;
     }
@@ -374,6 +602,13 @@ const TTS = {
       name.className = "tag";
       name.textContent = v.id;
       meta.appendChild(name);
+      if (isHiggs) {
+        const st = document.createElement("span");
+        st.className = "vd-meta";
+        st.textContent = (v.ref_seconds ? (Number(v.ref_seconds) + " 秒参考") : "参考音频")
+          + (v.ref_text ? " · 有参考文本" : "");
+        meta.appendChild(st);
+      }
 
       const del = document.createElement("button");
       del.type = "button";
@@ -385,6 +620,25 @@ const TTS = {
       li.appendChild(meta);
       listEl.appendChild(li);
     });
+  },
+
+  // ------------------------------------------------------------------ //
+  // Higgs 克隆音色（上传/录制参考音频 → 24 kHz 参考 WAV + JSON）
+  // ------------------------------------------------------------------ //
+  async loadHiggsCatalog() {
+    try {
+      const r = await fetch(API_PREFIX + "/tts/higgs/voices");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json() || {};
+      this._higgsVoices = data.voices || [];
+    } catch (err) {
+      this._higgsVoices = [];
+    }
+    if (this._isHiggsMode()) {
+      this._fillVoices(this._voices || []);
+    } else {
+      this._renderUserVoices(this._voices || []);
+    }
   },
 
   _setUploadHint(text, isError) {
@@ -442,7 +696,7 @@ const TTS = {
     const hint = document.getElementById("tts-voice-pending");
     if (hint) {
       hint.textContent = file
-        ? ("已就绪：" + file.name + "　点「上传并提取」")
+        ? ("已就绪：" + file.name + "　点「" + this._uploadBtnLabel() + "」")
         : "";
     }
     if (file) {
@@ -486,48 +740,73 @@ const TTS = {
       return;
     }
     if (name !== rawName && nameEl) nameEl.value = name;
-    if (btn) { btn.disabled = true; btn.textContent = "提取中…"; }
-    this._setUploadHint("正在提取音色特征（板端 NPU 推理，约 1 秒）…", false);
+    const isHiggs = this._isHiggsMode();
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = isHiggs ? "保存中…" : "提取中…";
+    }
+    this._setUploadHint(
+      isHiggs ? "正在保存 Higgs 参考音频（会转换成 24 kHz 单声道 float32）…"
+      : "正在提取音色特征（板端 NPU 推理，约 1 秒）…", false);
     try {
+      const refSecondsEl = document.getElementById("tts-higgs-ref-seconds");
+      const refTextEl = document.getElementById("tts-higgs-ref-text");
+      const refSeconds = refSecondsEl ? Number(refSecondsEl.value || 4) : 4;
+      const refText = refTextEl ? (refTextEl.value || "").trim() : "";
       let r;
       if (file) {
         const fd = new FormData();
         fd.append("file", file, file.name);
         fd.append("name", name);
-        r = await fetch(API_PREFIX + "/tts/voices/upload", {
-          method: "POST", body: fd,
-        });
+        if (isHiggs) {
+          fd.append("ref_seconds", String(refSeconds));
+          if (refText) fd.append("ref_text", refText);
+        }
+        const url = isHiggs ? "/tts/higgs/voices/upload" : "/tts/voices/upload";
+        r = await fetch(API_PREFIX + url, { method: "POST", body: fd });
       } else {
-        r = await fetch(API_PREFIX + "/tts/voices/upload-from-path", {
+        const body = { path: path, name: name };
+        if (isHiggs) {
+          body.ref_seconds = refSeconds;
+          if (refText) body.ref_text = refText;
+        }
+        const url = isHiggs ? "/tts/higgs/voices/upload-from-path"
+          : "/tts/voices/upload-from-path";
+        r = await fetch(API_PREFIX + url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: path, name: name }),
+          body: JSON.stringify(body),
         });
       }
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
-      const vname = data.name || "";
-      this._setUploadHint(
-        "音色「" + vname + "」提取完成，已在下拉里选中。", false);
+      const vname = data.name || name;
+      this._setUploadHint(isHiggs
+        ? ((data.detail || ("音色「" + vname + "」已保存为 Higgs 克隆音色"))
+           + "。已在下拉里选中。")
+        : ("音色「" + vname + "」提取完成，已在下拉里选中。"), false);
       this._setDroppedFile(null);
       if (pathEl) pathEl.value = "";
       if (nameEl) nameEl.value = "";
+      if (isHiggs && refTextEl) refTextEl.value = "";
       this._autoName = "";
       await this.loadCatalog();
       this._selectVoice(vname);
     } catch (err) {
       this._setUploadHint("上传失败: " + err.message, true);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = "上传并提取"; }
+      if (btn) { btn.disabled = false; btn.textContent = this._uploadBtnLabel(); }
     }
   },
 
   async deleteVoice(name) {
     if (!window.confirm("删除音色「" + name + "」？该音色将不能再用于合成。")) return;
+    const isHiggs = this._isHiggsMode();
     this._setUploadHint("正在删除音色「" + name + "」…", false);
     try {
+      const base = isHiggs ? "/tts/higgs/voices/" : "/tts/voices/";
       const r = await fetch(
-        API_PREFIX + "/tts/voices/" + encodeURIComponent(name),
+        API_PREFIX + base + encodeURIComponent(name),
         { method: "DELETE" });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
@@ -581,7 +860,7 @@ const TTS = {
   async previewVoice(selectEl) {
     const opt = this._voiceOpt(selectEl || document.getElementById("tts-voice"));
     const url = opt ? (opt.dataset.preview || "") : "";
-    const label = opt ? (VOICE_LABELS[opt.value] || opt.value) : "";
+    const label = opt ? (opt.textContent || VOICE_LABELS[opt.value] || opt.value) : "";
     if (!url) {
       this.setStatus("「" + (label || "当前音色") + "」没有试听样例", true);
       return;
@@ -608,6 +887,10 @@ const TTS = {
   _updateVoiceHint() {
     const hintEl = document.getElementById("tts-voice-hint");
     if (!hintEl) return;
+    if (this._isHiggsMode()) {
+      hintEl.textContent = "";
+      return;
+    }
     const voice = this._selectedVoice();
     const langEl = document.getElementById("tts-language");
     const lang = langEl ? langEl.value : "auto";
@@ -627,6 +910,12 @@ const TTS = {
       this.lastSnap = snap;
       this.render(snap);
       this.refreshHistory();
+      // 模型启用状态可能变化，定期刷新模型清单。
+      const now = Date.now();
+      if (!this._modelRefreshAt || now - this._modelRefreshAt > 15000) {
+        this._modelRefreshAt = now;
+        this.loadModels().catch(() => {});
+      }
     } catch (err) {
       this.setStatus("加载失败: " + err.message, true);
     }
@@ -710,14 +999,20 @@ const TTS = {
     }
 
     if (startBtn) {
-      startBtn.disabled = busyAny || snap.available === false || !capReady;
+      // ⚠️ **选中的模型没启用 ⇒ 不能开始**（2026-12-07 加）—— 能力「就绪」
+      // 只说明**至少有一个** TTS 在跑；选中的那个没跑，点开始只会被后端拒。
+      const selModel = this._selectedModel();
+      const modelOff = !!(selModel && selModel.running === false);
+      startBtn.disabled = busyAny || snap.available === false || !capReady || modelOff;
       startBtn.title = foreignOwner
         ? `语音模型正被「${foreignOwner}」占用，稍后再试`
-        : (capReady
-            ? ""
-            : (capLoading
-                ? "模型正在加载中，请稍候"
-                : "功能未启用：请先在算力配置启用 [TTS] 文字转语音模型"));
+        : (modelOff
+            ? `「${selModel.label || selModel.id}」未启用：请到「算力配置」页启用`
+            : (capReady
+                ? ""
+                : (capLoading
+                    ? "模型正在加载中，请稍候"
+                    : "功能未启用：请先在算力配置启用 [TTS] 文字转语音模型")));
     }
     if (stopBtn) {
       // ⚠️ **只有本卡自己的活才让点「停止」** ⇒ 不会误停别人的生成。
@@ -826,14 +1121,15 @@ const TTS = {
       language: langEl ? langEl.value : "auto",
       volume: volEl ? Number(volEl.value) / 100 : 0.1,
       play_to: playTo,
+      model_id: this._modelId || "",
     };
-    // 音色二选一:参考音色和**用户音色**都走 ref_speaker —— 两者同在
-    // SDK 的 speaker_embeddings 那张表里(tts.py 的查表就是
-    // speaker_embeddings[ref_speaker])。内置音色走 speaker。
-    // 两个都发会被 SDK 的 ref_speaker 优先级吃掉 —— 选了内置音色
-    // 也是默认音色。
     const voice = this._selectedVoice();
-    if (voice.id) {
+    if (this._isHiggsMode()) {
+      payload.language = "auto";
+      if (voice.id) payload.ref_speaker = voice.id;
+      const emo = this._selectedEmotion();
+      if (emo) payload.instruct = "<|emotion:" + emo + "|>";
+    } else if (voice.id) {
       if (voice.kind === "builtin") payload.speaker = voice.id;
       else payload.ref_speaker = voice.id;
     }
@@ -885,109 +1181,142 @@ const TTS = {
     const listEl = document.getElementById("tts-history-list");
     const countEl = document.getElementById("tts-history-count");
     if (!listEl) return;
-    listEl.innerHTML = "";
-    if (!items.length) {
+    const list = items || [];
+    if (countEl) countEl.textContent = list.length + " 条";
+    // ⚠️ **不要 5 秒轮询就整表 innerHTML=""**：那会把正在试听的
+    // <audio> 从 DOM 里连根拔掉，播到 5 秒左右就断（2026-12-16 实测）。
+    // 数据没变直接返回；变了也按 historyKey 复用旧行，只增删差异项。
+    const sig = JSON.stringify(list);
+    if (sig === this._historySignature) return;
+    this._historySignature = sig;
+    if (!list.length) {
+      listEl.innerHTML = "";
       const li = document.createElement("li");
       li.className = "vd-event-empty";
       li.textContent = "尚无生成记录，启动合成后结果显示在这里。";
       listEl.appendChild(li);
-    } else {
-      items.slice().reverse().forEach((it) => {
-        const li = document.createElement("li");
-        li.className = "vd-event";
+      return;
+    }
+    const ordered = list.slice().reverse();
+    const keyOf = (it) => String(it.output || it.output_url || it.ts || "");
+    const wanted = new Set(ordered.map(keyOf));
+    // 移除不再存在的行 / 空态占位；保留仍在列表里的旧行（含播放器状态）。
+    Array.from(listEl.children).forEach((child) => {
+      const k = child.dataset ? child.dataset.historyKey : "";
+      if (!k || !wanted.has(k)) child.remove();
+    });
+    const existing = new Map();
+    Array.from(listEl.children).forEach((child) => {
+      const k = child.dataset ? child.dataset.historyKey : "";
+      if (k) existing.set(k, child);
+    });
+    let anchor = null;
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      const it = ordered[i];
+      const key = keyOf(it);
+      let li = existing.get(key);
+      if (!li) {
+        li = this._buildHistoryItem(it, key);
+        listEl.insertBefore(li, anchor);
+      } else if (li.nextSibling !== anchor) {
+        listEl.insertBefore(li, anchor);
+      }
+      anchor = li;
+    }
+  },
 
-        const when = new Date((it.ts || 0) * 1000);
-        const whenStr = when.toLocaleString();
-        const url = it.output_url || "";
-        const filename = (it.output || "").split("/").filter(Boolean).pop()
-          || "tts.wav";
+  _buildHistoryItem(it, key) {
+    const li = document.createElement("li");
+    li.className = "vd-event";
+    if (key) li.dataset.historyKey = key;
 
-  // ...
-        const meta = document.createElement("div");
-        meta.className = "vd-event-meta";
-        [
-          whenStr,
-          it.speaker || "--",
-          (it.audio_sec || 0).toFixed(2) + "s",
-          (it.frames || 0) + " 帧",
-        ].forEach((txt) => {
-          const sp = document.createElement("span");
-          sp.className = "tag";
-          sp.textContent = txt;
-          meta.appendChild(sp);
+    const when = new Date((it.ts || 0) * 1000);
+    const whenStr = when.toLocaleString();
+    const url = it.output_url || "";
+    const filename = (it.output || "").split("/").filter(Boolean).pop()
+      || "tts.wav";
+
+    const meta = document.createElement("div");
+    meta.className = "vd-event-meta";
+    [
+      whenStr,
+      it.speaker || "--",
+      (it.audio_sec || 0).toFixed(2) + "s",
+      (it.frames || 0) + " 帧",
+    ].forEach((txt) => {
+      const sp = document.createElement("span");
+      sp.className = "tag";
+      sp.textContent = txt;
+      meta.appendChild(sp);
+    });
+    const path = document.createElement("span");
+    path.className = "vd-event-path";
+    path.textContent = it.output || "";
+    path.title = it.output || "";
+    meta.appendChild(path);
+
+    if (url) {
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "vd-btn vd-btn-mini vd-event-action";
+      playBtn.textContent = "▶ 试听";
+      meta.appendChild(playBtn);
+
+      const player = document.createElement("audio");
+      player.className = "tts-history-player hidden";
+      player.controls = true;
+      player.preload = "none";
+      player.src = url;
+      meta.appendChild(player);
+
+      const dlBtn = document.createElement("a");
+      dlBtn.className = "vd-btn vd-btn-mini vd-event-action";
+      dlBtn.href = url;
+      dlBtn.download = filename;
+      dlBtn.textContent = "⬇ 下载";
+      dlBtn.title = "下载 " + filename;
+      meta.appendChild(dlBtn);
+
+      playBtn.addEventListener("click", async () => {
+        const wasHidden = player.classList.contains("hidden");
+        document.querySelectorAll(
+          ".tts-history-player:not(.hidden)"
+        ).forEach((other) => {
+          if (other !== player) {
+            try { other.pause(); } catch (_) {}
+          }
         });
-        const path = document.createElement("span");
-        path.className = "vd-event-path";
-        path.textContent = it.output || "";
-        path.title = it.output || "";
-        meta.appendChild(path);
-
-        if (url) {
-          const playBtn = document.createElement("button");
-          playBtn.type = "button";
-          playBtn.className = "vd-btn vd-btn-mini vd-event-action";
-          playBtn.textContent = "▶ 试听";
-          meta.appendChild(playBtn);
-
-          const player = document.createElement("audio");
-          player.className = "tts-history-player hidden";
-          player.controls = true;
-          player.preload = "none";
-          player.src = url;
-          meta.appendChild(player);
-
-          const dlBtn = document.createElement("a");
-          dlBtn.className = "vd-btn vd-btn-mini vd-event-action";
-          dlBtn.href = url;
-          dlBtn.download = filename;
-          dlBtn.textContent = "⬇ 下载";
-          dlBtn.title = "下载 " + filename;
-          meta.appendChild(dlBtn);
-
-          playBtn.addEventListener("click", async () => {
-            const wasHidden = player.classList.contains("hidden");
-            document.querySelectorAll(
-              ".tts-history-player:not(.hidden)"
-            ).forEach((other) => {
-              if (other !== player) {
-                try { other.pause(); } catch (_) {}
-              }
-            });
-            const shared = this._audioEl();
-            if (shared && !shared.classList.contains("hidden")) {
-              try { shared.pause(); } catch (_) {}
-            }
-            if (wasHidden) {
-              player.classList.remove("hidden");
-              playBtn.textContent = "■ 停止";
-              try {
-                await player.play();
-              } catch (e) {
-                this.setStatus("试听失败: " + e.message, true);
-              }
-            } else {
-              try { player.pause(); } catch (_) {}
-              player.classList.add("hidden");
-              playBtn.textContent = "▶ 试听";
-            }
-          });
-          player.addEventListener("ended", () => {
-            playBtn.textContent = "▶ 试听";
-            player.classList.add("hidden");
-          });
+        const shared = this._audioEl();
+        if (shared && !shared.classList.contains("hidden")) {
+          try { shared.pause(); } catch (_) {}
         }
-
-        const text = document.createElement("div");
-        text.className = "vd-event-text";
-        text.textContent = it.text || "";
-
-        li.appendChild(meta);
-        li.appendChild(text);
-
-        listEl.appendChild(li);
+        if (wasHidden) {
+          player.classList.remove("hidden");
+          playBtn.textContent = "■ 停止";
+          try {
+            await player.play();
+          } catch (e) {
+            this.setStatus("试听失败: " + e.message, true);
+          }
+        } else {
+          try { player.pause(); } catch (_) {}
+          player.classList.add("hidden");
+          playBtn.textContent = "▶ 试听";
+        }
+      });
+      player.addEventListener("ended", () => {
+        playBtn.textContent = "▶ 试听";
+        player.classList.add("hidden");
       });
     }
-    if (countEl) countEl.textContent = items.length + " 条";
+
+    const text = document.createElement("div");
+    text.className = "vd-event-text";
+    text.textContent = it.text || "";
+
+    li.appendChild(meta);
+    li.appendChild(text);
+    return li;
   },
 
   /* ------------------------------------------------------------------ *
@@ -1183,22 +1512,20 @@ const TTS = {
     const sr = view.getUint32(0, true);
     const ch = view.getUint32(4, true);
     const n  = view.getUint32(8, true);
-    const sampleCount = sr === this.audioSampleRate
-      ? n
-      : Math.floor(n * (this.audioSampleRate / (sr || this.audioSampleRate)));
-    if (sampleCount <= 0) return;
-    const expectedBytes = sampleCount * ch * 4;
+    if (sr && sr !== this.audioSampleRate) this.audioSampleRate = sr;
+    if (n <= 0) return;
+    const expectedBytes = n * ch * 4;
     if (arrayBuf.byteLength < 12 + expectedBytes) return;
 
     const ctx = this.audioCtx;
     const f32 = new Float32Array(arrayBuf.slice(12, 12 + expectedBytes));
     for (let i = 0; i < f32.length; i++) f32[i] *= vol;
-    const buffer = ctx.createBuffer(ch, sampleCount, this.audioSampleRate);
+    const buffer = ctx.createBuffer(ch, n, sr || this.audioSampleRate);
   // ...
     for (let c = 0; c < ch; c++) {
       const data = buffer.getChannelData(c);
       if (ch === 1) data.set(f32);
-      else for (let i = 0; i < sampleCount; i++) data[i] = f32[i * ch + c];
+      else for (let i = 0; i < n; i++) data[i] = f32[i * ch + c];
     }
 
     const src = ctx.createBufferSource();
@@ -1512,7 +1839,9 @@ const RECORDER = {
     TTS._setDroppedFile(file);
     recButtons("ready");
     recSetStatus("已录 " + sec.toFixed(1) + "s");
-    recSetHint("录好了，音色名已自动填好 —— 点「上传并提取」开始提取。", false);
+    const isHiggs = TTS._isHiggsMode();
+    recSetHint("录好了，音色名已自动填好 —— 点「" + TTS._uploadBtnLabel() + "」"
+      + (isHiggs ? "保存为 Higgs 克隆音色。" : "开始提取。"), false);
   },
 
   reset() {
@@ -1527,27 +1856,46 @@ const RECORDER = {
 
   // 板子麦克风那条路：音频在板子上，后端录完直接注册（不用再上传一次）
   async recordFromBoard() {
+    const isHiggs = TTS._isHiggsMode();
     const nameEl = recEl("tts-voice-name");
-    let name = (nameEl && nameEl.value || "").trim();
-    if (!name) {
-      name = "rec_" + Date.now();
-      if (nameEl) nameEl.value = name;
+    let name = TTS._sanitizeVoiceName((nameEl && nameEl.value) || "");
+    if (!name) name = "rec_" + Date.now();
+    if (nameEl) nameEl.value = name;
+    let seconds = REC_BOARD_SECONDS;
+    let payload = { seconds: seconds, name: name };
+    if (isHiggs) {
+      const refSecondsEl = recEl("tts-higgs-ref-seconds");
+      const refTextEl = recEl("tts-higgs-ref-text");
+      const refSeconds = Number((refSecondsEl && refSecondsEl.value) || 4) || 4;
+      seconds = Math.min(REC_MAX_SECONDS, Math.max(REC_BOARD_SECONDS, refSeconds + 1));
+      payload = {
+        seconds: seconds,
+        name: name,
+        ref_seconds: refSeconds,
+        ref_text: refTextEl ? (refTextEl.value || "").trim() : "",
+      };
     }
     recButtons("recording");
     recSetStatus("板子录音中…");
-    recSetHint("对着板子的麦克风说话，说满 " + REC_BOARD_SECONDS + " 秒。");
+    recSetHint("对着板子的麦克风说话，说满 " + seconds + " 秒"
+      + (isHiggs ? "（Higgs 克隆会保存为 " + payload.ref_seconds + " 秒参考音频）。" : "。"));
     try {
-      const r = await fetch(API_PREFIX + "/tts/voices/record-from-board", {
+      const url = isHiggs ? "/tts/higgs/voices/record-from-board"
+        : "/tts/voices/record-from-board";
+      const r = await fetch(API_PREFIX + url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ seconds: REC_BOARD_SECONDS, name: name }),
+        body: JSON.stringify(payload),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
       recButtons("ready");
-      recSetStatus("已录 " + REC_BOARD_SECONDS + "s");
-      recSetHint("板子麦克风录好了，音色「" + (data.name || name)
-        + "」已经注册并在下拉里选中。", false);
+      recSetStatus("已录 " + seconds + "s");
+      recSetHint(isHiggs
+        ? ("板子麦克风录好了：" + (data.detail || ("音色「" + (data.name || name) + "」已保存"))
+           + "。已在下拉里选中。")
+        : ("板子麦克风录好了，音色「" + (data.name || name)
+           + "」已经注册并在下拉里选中。"), false);
       await TTS.loadCatalog();
       TTS._selectVoice(data.name || name);
     } catch (e) {

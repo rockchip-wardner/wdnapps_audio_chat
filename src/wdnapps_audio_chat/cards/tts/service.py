@@ -34,6 +34,7 @@ from app.core.audio.tts_bridge import (  # noqa: F401  (re-export)
     PLAY_DEVICE, PLAY_BROWSER, PLAY_BOTH, PLAY_QUEUE, PLAY_TARGETS,
     TTSRequest,
     default_ref_speaker,
+    tts_model_kind,
 )
 
 LOG = logging.getLogger("tts_session")
@@ -1195,6 +1196,8 @@ class TtsSession:
     def _emit(self) -> None:
         self._broadcast(self.snapshot())
 
+
+
     # ------------------------------------------------------------------ #
     def start(self, req: TTSRequest, owner: str = OWNER_CARD) -> dict:
         """发起一次合成。
@@ -1271,6 +1274,7 @@ class TtsSession:
         )
         self._worker.start()
         return self.snapshot()
+
 
     def _default_output_path(self) -> Path:
         # TTS 生成的 WAV 落到 config 资源目录的 ``tts`` 子目录下(典型
@@ -1415,7 +1419,7 @@ class TtsSession:
         self._worker = None
         # LLMSession 由 ComputeRegistry 持有并负责释放 —— 这里只停本服务的 worker。
 
-    def _resolve_session(self) -> Any:
+    def _resolve_session(self, req: Optional[TTSRequest] = None) -> Any:
         """这一轮该用哪个底层 ``LLMRPCSession``。
 
         ⚠️ **绑定了就用绑定的**（``self._bound_session``）⇒ 「同卡多份」
@@ -1427,11 +1431,22 @@ class TtsSession:
         **绝不**悄悄把活甩给对端板子。
         ⇒ 理由：PCM 要**过网络**拉回来 ⇒ 又慢又不稳；而且「借用远端设备
         的服务」本身就不该发生（用户 2026-12-01 明确要求）。
+
+        ⚠️⚠️ **按 model_id 定向**（2026-12-07 加）—— 板子上有两个 TTS ⇒
+        「按能力找」拿到的是**不确定**的那个 ⇒ 带了 ``model_id`` 就按 id 找
+        （``registry.get_session_for_model``）；没带（同传队列 / 数字人等）
+        ⇒ 走老行为。
         """
         if self._bound_session is not None:
             return self._bound_session
         from app.core.compute.registry import get_registry
-        return get_registry().get_session(
+        reg = get_registry()
+        model_id = (req.model_id or "").strip() if req is not None else ""
+        if model_id:
+            return reg.get_session_for_model(
+                SoftwareCapability.TEXT_TO_SPEECH, model_id,
+                include_remote=False)
+        return reg.get_session(
             SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
 
     def _infer_one(self, req: TTSRequest):
@@ -1454,7 +1469,7 @@ class TtsSession:
         找不到 swcap_text_to_speech capability → RuntimeError("功能未启用: swcap_text_to_speech")。
         """
         try:
-            sess = self._resolve_session()
+            sess = self._resolve_session(req)
         except RuntimeError as e:
             # 「功能未启用」有两种完全不同的成因，用户看到的文案必须区分：
             #   a) 本机有该能力的实例但**还在加载** → 等一等就好；
@@ -1493,7 +1508,28 @@ class TtsSession:
                     volume=req.volume,
                     no_play=no_play,
                     non_streaming_mode=req.non_streaming_mode,
-                                    )
+                )
+                # Higgs：页面选的音色 id（ref_speaker）映射成参考音频 ref_wav
+                #（自带 6 个参考音色；或用户克隆音色 <tts_voices>/higgs/<name>.wav）。
+                if tts_model_kind(req.model_id) == "higgs_tts":
+                    _hv = (str(getattr(req, "ref_speaker", "") or "").strip()
+                           or HIGGS_DEFAULT_VOICE)
+                    _hp = higgs_voice_ref_path(_hv)
+                    if _hp is None:
+                        raise RuntimeError(f"Higgs 参考音色不可用: {_hv!r}")
+                    kwargs["ref_wav"] = str(_hp)
+                    # 克隆音色的元数据：ref_text（可选）与建音色时选的参考长度
+                    # （4 s → 96000 / 10 s → 240000；文件本身已按该长度落盘）。
+                    _hmeta = higgs_voice_meta(_hv)
+                    _hrt = str(_hmeta.get("ref_text") or "").strip()
+                    if _hrt:
+                        kwargs["ref_text"] = _hrt
+                    try:
+                        _hrs = int(_hmeta.get("ref_seconds") or 0)
+                    except (TypeError, ValueError):
+                        _hrs = 0
+                    if _hrs > 0:
+                        kwargs["ref_seconds"] = _hrs
                 # ⚠️ **首窗帧数**透传给 SDK（0 = SDK 默认 25 帧）。
                 # ⚠️ **必须显式带上** —— 不带的话 SDK 用默认 50 帧 ⇒
                 # 首声要多等 ~1.5 s（同传链路最大的固定延迟）。
@@ -1595,9 +1631,10 @@ class TtsSession:
                 )
                 self._pcm_thread.start()
             # LAN fallback：worker 连不上 UDS 就改发
-            # wdndds/audio/tts_chunk/qwen3-tts；本机无 DDS writer
+            # wdndds/audio/tts_chunk/<model_id>；本机无 DDS writer
             # 所以 reader 一直 idle、回调不触发。
-            self._dds_chunk_reader_thread(model_id="qwen3-tts")
+            self._dds_chunk_reader_thread(
+                model_id=req.model_id or "qwen3-tts")
 
             # ``_infer_one`` already routes through the SDK with the
             # user's ``no_play`` intent — the SDK's internal
@@ -1788,6 +1825,94 @@ def _preview_url(name: str) -> str:
     return "/api/tts/voice-preview/" + name
 
 
+#: Higgs 可选的固定参考音色 —— 与 Qwen3-TTS 的 6 个内嵌参考音色同名同序
+#: （第一条 news_female = 默认「知性女声」）。这些 static/previews/<id>.wav
+#: 既是试听样例，也直接作为 Higgs 克隆的 ref_wav 参考音频（24 kHz /
+#: 16-bit / 4.8~6.5 s，_load_ref_wav 会取前 4 s）。
+HIGGS_VOICE_IDS = (
+    "news_female", "baby_girl", "lovely_girl",
+    "cool_lady", "male_announcer", "uncle_bass",
+)
+HIGGS_DEFAULT_VOICE = HIGGS_VOICE_IDS[0]
+
+
+#: 用户 Higgs 克隆音色的子目录（相对 ``get_tts_user_voices_root()``）。
+HIGGS_CLONE_SUBDIR = "higgs"
+
+
+def _higgs_clone_dir():
+    """用户 Higgs 克隆音色目录 ``<tts_voices>/higgs``；解析失败返回 None。"""
+    try:
+        from app.core.uploads import get_tts_user_voices_root
+        return get_tts_user_voices_root() / HIGGS_CLONE_SUBDIR
+    except Exception:                          # noqa: BLE001
+        return None
+
+
+def _valid_higgs_clone_name(name: str) -> bool:
+    """克隆音色名合法性：非空、无路径分隔符/前导点（防目录穿越）。"""
+    if not name or len(name) > 64:
+        return False
+    if name.startswith(".") or "/" in name or "\\" in name or "\x00" in name:
+        return False
+    return True
+
+
+def higgs_voice_ref_path(voice_id: str):
+    """Higgs 音色 id → 参考 wav 路径；未知音色或文件缺失返回 None。
+
+    * 固定 6 音色 → ``static/previews/<id>.wav``；
+    * 用户克隆音色 → ``<tts_voices>/higgs/<name>.wav``（与 .json 元数据同名）。
+    """
+    vid = str(voice_id or "").strip()
+    if not vid:
+        return None
+    if vid in HIGGS_VOICE_IDS:
+        p = VOICE_PREVIEW_DIR / (vid + ".wav")
+    else:
+        if not _valid_higgs_clone_name(vid):
+            return None
+        root = _higgs_clone_dir()
+        if root is None:
+            return None
+        p = root / (vid + ".wav")
+    try:
+        return p if p.is_file() else None
+    except OSError:
+        return None
+
+
+def higgs_voice_meta(voice_id_or_name: str) -> dict:
+    """Higgs 音色元数据：固定 6 音色返回 ``{}``；克隆音色读同名 ``.json``。
+
+    返回字段：``ref_seconds`` / ``source`` / ``created`` / ``ref_text``（存在才带）。
+    文件缺失或坏 json 一律返回 ``{}``（合成时走默认值）。
+    """
+    vid = str(voice_id_or_name or "").strip()
+    if not vid or vid in HIGGS_VOICE_IDS:
+        return {}
+    if not _valid_higgs_clone_name(vid):
+        return {}
+    root = _higgs_clone_dir()
+    if root is None:
+        return {}
+    p = root / (vid + ".json")
+    try:
+        if not p.is_file():
+            return {}
+        import json as _json
+        meta = _json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                          # noqa: BLE001
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    out = {}
+    for k in ("ref_seconds", "source", "created", "ref_text"):
+        if k in meta:
+            out[k] = meta[k]
+    return out
+
+
 def voice_catalog(model_dir=None) -> dict:
     """可用音色 + 语种清单(前端下拉的数据源)。
 
@@ -1850,6 +1975,54 @@ def _user_voice_entries() -> list:
     except OSError:
         return []
     return [{"id": n, "kind": "user", "dialect": ""} for n in names]
+
+
+def higgs_voice_catalog() -> dict:
+    """Higgs 音色清单（**读盘**，不依赖 worker）。
+
+    * 固定 6 音色不在这里列（前端从 ``/voices`` 里按 ``HIGGS_VOICE_IDS`` 取）；
+      这里只列**用户克隆音色**（``<resource_dir>/tts_voices/higgs``，每个
+      ``<name>.json`` + 同名 ``<name>.wav`` 参考音频）：``status == "ready"``
+      且 wav 存在的才算。
+    * 坏的 json / 缺 wav 的条目跳过（不能让一个坏文件把整个清单搞崩）。
+    """
+    import json as _json
+    root = _higgs_clone_dir()
+    if root is None:
+        return {"voices": [], "dir": ""}
+    voices = []
+    try:
+        paths = sorted(root.glob("*.json"))
+    except OSError:
+        paths = []
+    for p in paths:
+        try:
+            meta = _json.loads(p.read_text(encoding="utf-8"))
+        except Exception:                      # noqa: BLE001
+            continue
+        if not isinstance(meta, dict):
+            continue
+        vid = str(meta.get("id") or p.stem).strip()
+        if not _valid_higgs_clone_name(vid):
+            continue
+        if str(meta.get("status") or "ready") != "ready":
+            continue
+        try:
+            if not (root / (vid + ".wav")).is_file():
+                continue
+        except OSError:
+            continue
+        voices.append({
+            "id": vid,
+            "kind": "clone",
+            "status": "ready",
+            "label": vid,
+            "ref_seconds": meta.get("ref_seconds"),
+            "source": str(meta.get("source") or ""),
+            "created": meta.get("created"),
+            "ref_text": str(meta.get("ref_text") or ""),
+        })
+    return {"voices": voices, "dir": str(root)}
 
 
 # --------------------------------------------------------------------------- #

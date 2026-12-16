@@ -7,6 +7,11 @@ Mirrors ``app/api/video_detection.py``:
 * ``POST /api/tts/stop``    — request graceful stop
 * ``GET  /api/tts/history`` — recent output WAVs
 * ``GET  /api/tts/output``  — stream the WAV produced by the latest run
+* ``GET  /api/tts/higgs/voices`` — Higgs 克隆音色清单
+* ``POST /api/tts/higgs/voices/upload`` — 上传 Higgs 克隆参考音频
+* ``POST /api/tts/higgs/voices/upload-from-path`` — 从板端路径创建 Higgs 克隆音色
+* ``POST /api/tts/higgs/voices/record-from-board`` — 板载麦克风录制 Higgs 克隆音色
+* ``DELETE /api/tts/higgs/voices/{name}`` — 删除 Higgs 克隆音色
 * ``WS   /api/tts/ws``      — pushes snapshots on state change
 """
 from __future__ import annotations
@@ -31,6 +36,9 @@ from fastapi import (
 from fastapi.responses import FileResponse
 
 from wdnapps_audio_chat.cards.tts.service import (
+    HIGGS_CLONE_SUBDIR,
+    HIGGS_DEFAULT_VOICE,
+    HIGGS_VOICE_IDS,
     PLAY_BOTH,
     PLAY_DEVICE,
     PLAY_TARGETS,
@@ -39,6 +47,8 @@ from wdnapps_audio_chat.cards.tts.service import (
     VOICE_PREVIEW_DIR,
     default_ref_speaker,
     get_session,
+    higgs_voice_catalog,
+    higgs_voice_ref_path,
     voice_catalog,
 )
 
@@ -69,6 +79,30 @@ def _voice_catalog() -> dict:
 async def tts_voices() -> dict:
     """可用音色 + 语种清单。前端下拉按这个渲染,不在页面里硬编码。"""
     return _voice_catalog()
+
+
+def _tts_models() -> list:
+    """本机可用的 TTS 模型清单（前端「TTS 模型」下拉的数据源）。
+
+    ⚠️ **为什么要有**（2026-12-07 加）—— 板子上有两个 TTS ⇒ 卡片得让用户选；
+    而且「按能力找会话」在两个模型都提供 ``swcap_text_to_speech`` 时会拿到
+    **不确定**的那个 ⇒ 必须按 ``model_id`` 定向。
+    """
+    try:
+        from app.core.audio.tts_bridge import tts_models
+        return list(tts_models() or [])
+    except Exception as e:  # noqa: BLE001 — core 没就绪 / 清单取不到
+        _tts_log(f"模型清单不可用: {e}")
+        return []
+
+
+@router.get("/models")
+async def tts_model_list() -> dict:
+    """本机可用的 TTS 模型清单（id / 显示名 / 是否已启用 / 有没有音色与语种）。
+
+    清单来自 worker manifest ⇒ **装了就有，没装就没有**。
+    """
+    return {"models": _tts_models()}
 
 
 @router.get("/voice-preview/{name}")
@@ -679,17 +713,494 @@ async def tts_voice_delete(name: str) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- #
+# Higgs 音色库（克隆参考音频：24 kHz / 单声道 / float32，4 s 或 10 s）        #
+# --------------------------------------------------------------------------- #
+_HIGGS_ALLOWED_EXT = (".wav", ".flac", ".aiff", ".aif", ".mp3", ".m4a",
+                      ".opus", ".ogg")
+_HIGGS_MIN_SRC_SECONDS = 1.0
+_HIGGS_MAX_SRC_SECONDS = 60.0
+_HIGGS_SAMPLE_RATE = 24000
+_HIGGS_REF_SAMPLES = {4: 96000, 10: 240000}
+
+
+def _higgs_probe_audio(path: Path) -> dict:
+    """只读音频头探测时长/采样率；未装 PyAV 时返回空。"""
+    try:
+        import av
+    except Exception:  # noqa: BLE001
+        return {}
+    try:
+        c = av.open(str(path))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"无法解析音频: {exc}")
+    try:
+        st = c.streams.audio[0]
+        sr = int(st.codec_context.sample_rate or 0)
+        dur = 0.0
+        if st.duration and st.time_base:
+            dur = float(st.duration * st.time_base)
+        if not dur and getattr(c, "duration", None):
+            dur = float(c.duration) / 1e6
+        return {
+            "codec": str(st.codec_context.name),
+            "sample_rate": sr,
+            "channels": int(st.codec_context.channels or 1),
+            "duration": dur,
+        }
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"无法解析音频: {exc}")
+    finally:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _higgs_voices_root() -> Path:
+    from app.core.uploads import get_tts_user_voices_root
+    root = get_tts_user_voices_root() / HIGGS_CLONE_SUBDIR
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return root
+
+
+def _higgs_ref_seconds(raw) -> int:
+    """解析 Higgs 参考长度：仅 4 / 10 秒，默认 4 秒。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 4
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        if isinstance(raw, float) and not raw.is_integer():
+            raise ValueError
+        val = int(str(raw).strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="ref_seconds 只能是 4 或 10")
+    if val not in _HIGGS_REF_SAMPLES:
+        raise HTTPException(status_code=400, detail="ref_seconds 只能是 4 或 10")
+    return val
+
+
+def _higgs_decode_audio(path: Path):
+    """PyAV 解码音频 -> (单声道 float32 采样, 原始采样率)。"""
+    try:
+        import av
+        import numpy as np
+    except Exception as exc:                   # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"音频解码组件不可用: {exc}")
+    try:
+        container = av.open(str(path))
+    except Exception as exc:                   # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"无法解析音频: {exc}")
+    try:
+        if not container.streams.audio:
+            raise HTTPException(status_code=400, detail="音频文件里没有音轨")
+        stream = container.streams.audio[0]
+        sr = int(stream.codec_context.sample_rate or stream.rate or 0)
+        if sr <= 0:
+            raise HTTPException(status_code=400, detail="无法解析音频采样率")
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
+        chunks = []
+        try:
+            for frame in container.decode(stream):
+                _outs = resampler.resample(frame)
+                if _outs is None:
+                    _outs = []
+                elif not isinstance(_outs, (list, tuple)):
+                    _outs = [_outs]
+                for out in _outs:
+                    chunks.append(
+                        np.asarray(out.to_ndarray(), dtype=np.float32).reshape(-1))
+            _outs = resampler.resample(None)
+            if _outs is None:
+                _outs = []
+            elif not isinstance(_outs, (list, tuple)):
+                _outs = [_outs]
+            for out in _outs:
+                chunks.append(
+                    np.asarray(out.to_ndarray(), dtype=np.float32).reshape(-1))
+        except HTTPException:
+            raise
+        except Exception as exc:               # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"无法解码音频: {exc}")
+        if not chunks:
+            raise HTTPException(status_code=400, detail="音频为空")
+        x = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+        if x.size == 0:
+            raise HTTPException(status_code=400, detail="音频为空")
+        return x.astype(np.float32, copy=False), sr
+    finally:
+        try:
+            container.close()
+        except Exception:                      # noqa: BLE001
+            pass
+
+
+def _higgs_resample_24k(x, sr: int):
+    """用 scipy.resample_poly 重采样到 24 kHz（延迟 import）。"""
+    import numpy as np
+    sr = int(sr)
+    if sr == _HIGGS_SAMPLE_RATE:
+        return np.asarray(x, dtype=np.float32)
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+    except ImportError:
+        n_out = int(round(len(x) * _HIGGS_SAMPLE_RATE / float(sr)))
+        idx = np.linspace(0, len(x) - 1, n_out)
+        return np.interp(idx, np.arange(len(x)), x).astype(np.float32)
+    g = gcd(sr, _HIGGS_SAMPLE_RATE)
+    y = resample_poly(x, _HIGGS_SAMPLE_RATE // g, sr // g)
+    return np.asarray(y, dtype=np.float32)
+
+
+def _higgs_make_ref(x, n: int):
+    """按 _select_ref_window 语义生成定长参考采样（960 整数倍）。"""
+    import numpy as np
+    if len(x) <= n:
+        out = np.zeros(n, dtype=np.float32)
+        if len(x):
+            out[:len(x)] = x
+        return out
+    hop = 480  # 20 ms @ 24 kHz
+    n_frames = max(1, len(x) // hop)
+    frames = x[:n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+    p90 = float(np.percentile(rms, 90))
+    if p90 <= 1e-6:
+        active = np.ones(n_frames, dtype=np.float32)
+        rms = np.ones(n_frames, dtype=np.float64)
+    else:
+        active = (rms >= p90 * 0.15).astype(np.float32)
+    win = max(1, int(round(n / float(hop))))
+    c_rms = np.concatenate([[0.0], np.cumsum(rms)])
+    c_act = np.concatenate([[0.0], np.cumsum(active)])
+    starts = np.arange(0, max(1, n_frames - win + 1))
+    ends = np.minimum(starts + win, n_frames)
+    cnt = np.maximum(1, ends - starts)
+    score = (((c_rms[ends] - c_rms[starts]) / cnt)
+             * ((c_act[ends] - c_act[starts]) / cnt))
+    best_frame = int(starts[int(np.argmax(score))])
+    start = best_frame * hop
+    seg = np.array(x[start:start + n], dtype=np.float32, copy=True)
+    if len(seg) < n:
+        pad = np.zeros(n, dtype=np.float32)
+        pad[:len(seg)] = seg
+        seg = pad
+    peak = float(np.max(np.abs(seg))) if seg.size else 0.0
+    if peak > 1e-6:
+        seg = (seg / peak * 0.95).astype(np.float32)
+    return seg
+
+
+def _higgs_write_wav_f32(path: Path, samples, sr: int = _HIGGS_SAMPLE_RATE) -> None:
+    """写 24 kHz / 单声道 / float32 RIFF/WAVE（higgs_tts._read_wav 可直接读）。"""
+    import struct
+    import numpy as np
+    data = np.asarray(samples, dtype="<f4").tobytes()
+    block_align = 4
+    header = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE"
+    header += b"fmt " + struct.pack(
+        "<IHHIIHH", 16, 3, 1, sr, sr * block_align, block_align, 32)
+    header += b"data" + struct.pack("<I", len(data)) + data
+    path.write_bytes(header)
+
+
+def _higgs_convert_ref_src(src_path: Path, dst_path: Path, ref_seconds: int) -> float:
+    """源音频 -> 24 kHz 单声道 float32 定长参考 WAV；返回源音频实际时长（秒）。"""
+    x, sr = _higgs_decode_audio(src_path)
+    dur = len(x) / float(sr) if sr else 0.0
+    x = _higgs_resample_24k(x, sr)
+    n = _HIGGS_REF_SAMPLES[int(ref_seconds)]
+    ref = _higgs_make_ref(x, n)
+    _higgs_write_wav_f32(dst_path, ref)
+    return dur
+
+
+def _higgs_available_voice_ids() -> list:
+    """Higgs 可选音色 id：固定 6 音色 + 已就绪的用户克隆音色。"""
+    ids = list(HIGGS_VOICE_IDS)
+    try:
+        for v in higgs_voice_catalog().get("voices", []):
+            if v.get("kind") != "clone" or v.get("status") != "ready":
+                continue
+            vid = str(v.get("id") or "").strip()
+            if vid and vid not in ids:
+                ids.append(vid)
+    except Exception:                          # noqa: BLE001
+        pass
+    return ids
+
+
+def _higgs_register(voice_name: str, blob: bytes, source: str,
+                    ref_seconds=4, ref_text: str = "",
+                    ext: Optional[str] = None) -> dict:
+    """登记一个 Higgs 克隆音色：校验 → 转 24 kHz 参考 WAV → 写元数据。
+
+    只保存 24 kHz 参考 WAV + JSON（不做 NPU 编码、无 pending）。
+    """
+    if not blob:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if len(blob) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件过大（上限 {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB）")
+    root = _higgs_voices_root()
+    if ((root / f"{voice_name}.json").is_file()
+            or (root / f"{voice_name}.wav").is_file()):
+        raise HTTPException(
+            status_code=409,
+            detail=f"音色「{voice_name}」已存在，换个名字，或先把它删掉")
+    _clones = {v.get("id") for v in higgs_voice_catalog().get("voices", [])
+               if v.get("kind") == "clone"}
+    if voice_name in _clones:
+        raise HTTPException(
+            status_code=409,
+            detail=f"音色「{voice_name}」已存在，换个名字，或先把它删掉")
+    if voice_name in HIGGS_VOICE_IDS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"「{voice_name}」是预设音色的名字，请换一个")
+    ext = (ext if ext is not None else Path(source or "").suffix).lower()
+    if ext not in _HIGGS_ALLOWED_EXT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的格式 {ext or '(无扩展名)'}；"
+                   f"支持: {', '.join(_HIGGS_ALLOWED_EXT)}")
+    ref_seconds = _higgs_ref_seconds(ref_seconds)
+    src_path = root / f"{voice_name}.src{ext}"
+    wav_path = root / f"{voice_name}.wav"
+    json_path = root / f"{voice_name}.json"
+    try:
+        src_path.write_bytes(blob)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"写入 {src_path} 失败: {exc}")
+    try:
+        info = _higgs_probe_audio(src_path)
+    except HTTPException:
+        try:
+            src_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    dur = float(info.get("duration") or 0.0)
+    if dur and dur < _HIGGS_MIN_SRC_SECONDS:
+        try:
+            src_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=400,
+            detail=f"音频太短（{dur:.2f} 秒）：至少要 {_HIGGS_MIN_SRC_SECONDS:g} 秒")
+    if dur and dur > _HIGGS_MAX_SRC_SECONDS:
+        try:
+            src_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=400,
+            detail=f"音频太长（{dur:.1f} 秒）：请裁到 {_HIGGS_MAX_SRC_SECONDS:g} 秒以内")
+    try:
+        actual_dur = _higgs_convert_ref_src(
+            src_path, wav_path, int(ref_seconds))
+    except HTTPException:
+        for p in (src_path, wav_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    except Exception as exc:                   # noqa: BLE001
+        for p in (src_path, wav_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise HTTPException(status_code=400, detail=f"音频转换失败: {exc}")
+    if actual_dur and (actual_dur < _HIGGS_MIN_SRC_SECONDS
+                       or actual_dur > _HIGGS_MAX_SRC_SECONDS):
+        for p in (src_path, wav_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if actual_dur < _HIGGS_MIN_SRC_SECONDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"音频太短（{actual_dur:.2f} 秒）：至少要 "
+                       f"{_HIGGS_MIN_SRC_SECONDS:g} 秒")
+        raise HTTPException(
+            status_code=400,
+            detail=f"音频太长（{actual_dur:.1f} 秒）：请裁到 "
+                   f"{_HIGGS_MAX_SRC_SECONDS:g} 秒以内")
+    try:
+        src_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not dur:
+        dur = actual_dur
+    meta = {
+        "id": voice_name,
+        "status": "ready",
+        "ref_seconds": int(ref_seconds),
+        "source": source or f"{voice_name}.wav",
+        "created": time.time(),
+    }
+    _ref_text = str(ref_text or "").strip()
+    if _ref_text:
+        meta["ref_text"] = _ref_text
+    try:
+        json_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        for p in (wav_path, json_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise HTTPException(status_code=500, detail=f"保存音色失败: {exc}")
+    detail = f"已保存 Higgs 克隆音色「{voice_name}」（{int(ref_seconds)} 秒参考）"
+    if dur and dur < int(ref_seconds):
+        detail += (f"；原音频 {dur:.2f} 秒不足 {int(ref_seconds)} 秒，"
+                   f"已自动补静音")
+    return {
+        "status": "ok",
+        "name": voice_name,
+        "detail": detail,
+        "voices": higgs_voice_catalog().get("voices", []),
+    }
+
+
+@router.get("/higgs/voices")
+async def tts_higgs_voices() -> dict:
+    """Higgs 克隆音色清单（固定 6 音色仍从 /voices 取）。"""
+    return higgs_voice_catalog()
+
+
+@router.post("/higgs/voices/upload")
+async def tts_higgs_voice_upload(
+    file: UploadFile = File(..., description="参考音频（wav/flac/aiff/mp3/m4a/opus/ogg）"),
+    name: str = Form("", description="音色名；留空则取文件名"),
+    ref_seconds: str = Form("4", description="参考长度：4 或 10 秒"),
+    ref_text: str = Form("", description="参考音频对应文本（可选）"),
+) -> dict:
+    raw = (file.filename or "").strip()
+    stem = Path(raw).stem if raw else ""
+    voice_name = _sanitize_voice_name(name or stem)
+    try:
+        blob = await file.read()
+    except Exception as exc:                   # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"读取上传文件失败: {exc}")
+    return _higgs_register(
+        voice_name, blob, source=raw or f"{voice_name}.wav",
+        ref_seconds=ref_seconds, ref_text=ref_text)
+
+
+@router.post("/higgs/voices/upload-from-path")
+async def tts_higgs_voice_upload_from_path(
+        payload: Optional[dict] = None) -> dict:
+    payload = payload or {}
+    raw_path = str(payload.get("path") or "").strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="缺少 path")
+    target = _resolve_board_file(raw_path)
+    voice_name = _sanitize_voice_name(
+        str(payload.get("name") or "").strip() or Path(str(target)).stem)
+    try:
+        blob = target.read_bytes()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"读取文件失败: {exc}")
+    return _higgs_register(
+        voice_name, blob, source=str(target),
+        ref_seconds=payload.get("ref_seconds", 4),
+        ref_text=str(payload.get("ref_text") or ""))
+
+
+@router.post("/higgs/voices/record-from-board")
+async def tts_higgs_voice_record_from_board(
+        payload: Optional[dict] = None) -> dict:
+    """用板载麦克风录一段参考音频，转换并保存为 Higgs 克隆音色。
+
+    Body: ``{"seconds": 6, "name": "rec_143052",
+    "ref_seconds": 4, "ref_text": ""}``
+    """
+    import os
+    import tempfile
+    payload = payload or {}
+    raw_name = str(payload.get("name") or "").strip()
+    voice_name = _sanitize_voice_name(raw_name or "board_rec")
+    ref_seconds = _higgs_ref_seconds(payload.get("ref_seconds"))
+    ref_text = str(payload.get("ref_text") or "")
+    try:
+        seconds = float(payload.get("seconds") or _RECORD_DEFAULT_SECONDS)
+    except (TypeError, ValueError):
+        seconds = _RECORD_DEFAULT_SECONDS
+    seconds = max(_RECORD_MIN_SECONDS + 0.5,
+                  min(seconds, _RECORD_MAX_SECONDS))
+    fd, tmp_name = tempfile.mkstemp(prefix="tts_higgs_rec_", suffix=".wav")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        try:
+            await _record_board_wav(seconds, tmp)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=f"录不了：{exc}")
+        blob = tmp.read_bytes()
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return _higgs_register(
+        voice_name, blob, source="板子麦克风录音",
+        ref_seconds=ref_seconds, ref_text=ref_text, ext=".wav")
+
+
+@router.delete("/higgs/voices/{name}")
+async def tts_higgs_voice_delete(name: str) -> dict:
+    """删除一个 Higgs 克隆音色（预设不可删；盘上同名文件全部删除）。"""
+    key = _sanitize_voice_name(name)
+    if key in HIGGS_VOICE_IDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"「{key}」是预设音色，不能删除（预设随模型目录发布）")
+    _v = {v["id"]: v for v in higgs_voice_catalog().get("voices", [])}.get(key)
+    if _v is not None and _v.get("kind") != "clone":
+        raise HTTPException(
+            status_code=400,
+            detail=f"「{key}」是预设音色，不能删除（预设随模型目录发布）")
+    root = _higgs_voices_root()
+    removed = []
+    for p in sorted(root.glob(f"{key}.*")):
+        try:
+            p.unlink()
+            removed.append(p.name)
+        except OSError:
+            pass
+    return {
+        "status": "ok",
+        "name": key,
+        "removed": removed,
+        "voices": higgs_voice_catalog().get("voices", []),
+    }
+
+
 @router.post("/start")
 async def tts_start(payload: Optional[dict] = None) -> dict:
     """Body fields match ``TTSRequest``: ``text`` (required), ``language``,
     ``speaker``, ``ref_speaker`` (default: the first bundled reference
-    speaker),
+    speaker；Higgs 可选固定 6 音色或 ``<tts_voices>/higgs`` 下的克隆音色),
     ``volume`` (0.0–1.0, default 0.1), ``play_to`` (``"device"`` /
     ``"browser"`` / ``"both"``, default ``"device"``), ``no_play``,
-    ``non_streaming_mode``, ``output`` (auto-filled when empty).
+    ``non_streaming_mode``, ``output`` (auto-filled when empty),
+    ``model_id``（不传则取第一个已启用的 TTS 模型）。
 
-    ``instruct`` (风格提示) 只作 SDK 透传,**页面不暴露**: 官方能力表里
-    Base 权重没有 instruction control,填了不改变语气。
+    ``instruct``（风格提示）：Higgs 用作情绪/指令前缀（见
+    ``higgs_tts._emotion_prefix``，可填情绪名、``<|emotion:NAME|>`` 或自然
+    语言）；其它模型仍只作 SDK 透传。
 
     When ``play_to`` contains ``"browser"`` the WAV written to ``output``
     is served back via ``GET /api/tts/output?path=...`` so the page can
@@ -698,6 +1209,22 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
     text = (payload.get("text") or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text 不能为空")
+
+    # 选定 TTS 模型；未指定时取第一个已启用的。
+    models = _tts_models()
+    model_id = str(payload.get("model_id", "") or "").strip()
+    if models:
+        known = {m["id"] for m in models}
+        if model_id and model_id not in known:
+            raise HTTPException(
+                status_code=400,
+                detail=f"未知的 TTS 模型 {model_id!r}；本机可用: "
+                       f"{', '.join(sorted(known))}",
+            )
+        if not model_id:
+            running = [m["id"] for m in models if m.get("running")]
+            model_id = running[0] if running else models[0]["id"]
+    meta = next((m for m in models if m["id"] == model_id), None)
 
     try:
         volume = float(payload.get("volume", 0.1))
@@ -714,21 +1241,45 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
 
     speaker = str(payload.get("speaker", "") or "").strip()
     ref_speaker = str(payload.get("ref_speaker", "") or "").strip()
-    # 两个都不给才回落默认参考音色 —— 无条件补会把 speaker 的路堵死
-    # (SDK 里 ref_speaker 优先级高于 speaker)。
-    if not speaker and not ref_speaker:
-        ref_speaker = default_ref_speaker()
-
-    # 音色必须是本模型真有的:Base 权重里内置音色那几行是未训练的噪声,
-    # 塞给 talker 等于没给音色条件 → 每次生成自由发挥。按清单拒掉。
-    avail = {v["id"] for v in _voice_catalog().get("voices", [])}
-    for name, kind in ((speaker, "内置音色"), (ref_speaker, "参考音色")):
-        if name and name not in avail:
+    is_higgs = bool(meta is not None and meta.get("kind") == "higgs_tts")
+    if is_higgs:
+        # Higgs：固定 6 音色 + 用户克隆音色（<tts_voices>/higgs/）。
+        _avail_higgs = _higgs_available_voice_ids()
+        if speaker:
             raise HTTPException(
                 status_code=400,
-                detail=f"本模型没有{kind} {name!r};"
-                       f"当前可用: {', '.join(sorted(avail)) or '无'}",
+                detail=(f"Higgs 不支持内置 speaker {speaker!r}（那是 Qwen3-TTS 的"
+                        f"参数）；可选音色: {', '.join(_avail_higgs)}"),
             )
+        if not ref_speaker:
+            ref_speaker = HIGGS_DEFAULT_VOICE
+        if ref_speaker not in _avail_higgs:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"Higgs 没有音色 {ref_speaker!r}；可选: "
+                        f"{', '.join(_avail_higgs)}"),
+            )
+        if higgs_voice_ref_path(ref_speaker) is None:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Higgs 参考音频文件缺失: {ref_speaker}.wav",
+            )
+    else:
+        # 两个都不给才回落默认参考音色 —— 无条件补会把 speaker 的路堵死
+        # (SDK 里 ref_speaker 优先级高于 speaker)。
+        if not speaker and not ref_speaker:
+            ref_speaker = default_ref_speaker()
+
+        # 音色必须是本模型真有的:Base 权重里内置音色那几行是未训练的噪声,
+        # 塞给 talker 等于没给音色条件 → 每次生成自由发挥。按清单拒掉。
+        avail = {v["id"] for v in _voice_catalog().get("voices", [])}
+        for name, kind in ((speaker, "内置音色"), (ref_speaker, "参考音色")):
+            if name and name not in avail:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"本模型没有{kind} {name!r};"
+                           f"当前可用: {', '.join(sorted(avail)) or '无'}",
+                )
 
     req = TTSRequest(
         text=text,
@@ -741,6 +1292,7 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
         play_to=play_to,
         output=str(payload.get("output", "") or ""),
         non_streaming_mode=bool(payload.get("non_streaming_mode", False)),
+        model_id=model_id,
         # ⚠️ **首窗帧数**（诊断用）—— 0 = SDK 默认（见
         # ``wdnai.backends.tts.FIRST_WINDOW_FRAMES``）。50 = 上游行为。
         first_window_frames=int(payload.get("first_window_frames", 0) or 0),
@@ -958,6 +1510,9 @@ async def tts_ws(ws: WebSocket) -> None:
 
     sub_id: Optional[str] = None
     audio_q: Optional[asyncio.Queue] = None
+    # ⚠️ **只是个提示值**（2026-12-07 补）—— 真正的采样率在**每个二进制分片
+    # 的头里**（``(sr, ch, n)``）⇒ 前端以分片头为准建 buffer。这里给的是
+    # 「默认那个」。
     audio_sr = 24000
     audio_ch = 1
     stop_event = asyncio.Event()
