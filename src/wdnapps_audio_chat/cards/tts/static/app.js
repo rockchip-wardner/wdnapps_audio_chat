@@ -14,16 +14,6 @@ const VOICE_LABELS = {
   cool_lady: "高冷御姐音",
   male_announcer: "男播音员音",
   uncle_bass: "磁性大叔音",
-
-  vivian: "Vivian · 中文女声",
-  serena: "Serena · 中文女声",
-  uncle_fu: "Uncle Fu · 中文男声",
-  dylan: "Dylan · 北京话男声",
-  eric: "Eric · 四川话男声",
-  ryan: "Ryan · 英文男声",
-  aiden: "Aiden · 英文男声",
-  ono_anna: "Ono Anna · 日文女声",
-  sohee: "Sohee · 韩文女声",
 };
 // Higgs Audio v3 官方 21 个情绪标签（官方 PROMPTING.md / tokenizer 顺序）。
 const HIGGS_EMOTION_LABELS = {
@@ -61,10 +51,6 @@ const LANGUAGE_LABELS = {
   portuguese: "葡萄牙文",
   spanish: "西班牙文",
   italian: "意大利文",
-};
-const DIALECT_LABELS = {
-  sichuan_dialect: "四川话",
-  beijing_dialect: "北京话",
 };
 
 const TTS = {
@@ -331,20 +317,18 @@ const TTS = {
     return (this._models || []).find((m) => m.id === id) || null;
   },
 
-  // Higgs Audio v3：固定 6 个参考音色 + 克隆音色。
+  // Higgs Audio v3：音色来自注册表
   _isHiggsMode() {
     const m = this._selectedModel();
     return !!(m && m.kind === "higgs_tts");
   },
 
-  // 当前模型能用的音色清单：Higgs = kind="ref" 的 6 个参考音色 + 克隆音色。
+  // 当前模型能用的音色清单：Higgs = 注册表音色
   _voiceListForMode(voices) {
     const list = voices || [];
     if (this._isHiggsMode()) {
-      const refs = list.filter((v) => v.kind === "ref");
-      const clones = (this._higgsVoices || [])
+      return (this._higgsVoices || [])
         .filter((v) => v.kind === "clone" && v.status === "ready");
-      return refs.concat(clones);
     }
     return list;
   },
@@ -485,21 +469,31 @@ const TTS = {
     this._renderUserVoices(voices);
   },
 
-  // 音色分四组渲染（应用页的下拉、向导页的下拉共用一份）。
-  // kind: "ref" = 内嵌参考音色, "clone" = Higgs 克隆音色,
-  // "builtin" = 模型自带的内置音色, "user" = 用户上传参考音频现场提取的音色。
+  // 音色按分组渲染：Higgs 按后端给的 group，其它模型按 kind。
   _voiceGroups(voices) {
-    const ref = [], clone = [], builtin = [], user = [];
-    (voices || []).forEach((v) => {
+    const list = voices || [];
+    if (this._isHiggsMode()) {
+      const order = ["女声·旁白", "女声·角色", "男声·旁白", "男声·角色", "我的克隆音色"];
+      const buckets = new Map();
+      list.forEach((v) => {
+        const g = v.group || "我的克隆音色";
+        if (!buckets.has(g)) buckets.set(g, []);
+        buckets.get(g).push(v);
+      });
+      const out = [];
+      order.forEach((g) => {
+        if (buckets.has(g)) { out.push([g, buckets.get(g)]); buckets.delete(g); }
+      });
+      buckets.forEach((arr, g) => out.push([g, arr]));
+      return out;
+    }
+    const ref = [], user = [];
+    list.forEach((v) => {
       if (v.kind === "ref") ref.push(v);
-      else if (v.kind === "clone") clone.push(v);
       else if (v.kind === "user") user.push(v);
-      else builtin.push(v);
     });
     return [
       ["默认音色", ref],
-      ["克隆音色", clone],
-      ["内置音色（模型自带）", builtin],
       ["我的音色", user],
     ];
   },
@@ -513,7 +507,7 @@ const TTS = {
       list.forEach((v) => {
         const o = document.createElement("option");
         o.value = v.id;
-        o.textContent = VOICE_LABELS[v.id] || v.id;
+        o.textContent = v.label || VOICE_LABELS[v.id] || v.id;
         o.dataset.kind = v.kind || "";
         o.dataset.dialect = v.dialect || "";
         // 试听样例的 URL（没有样例 → 空 → 该音色不给试听按钮）
@@ -536,7 +530,7 @@ const TTS = {
       '#wd-wizard-root-tts [data-field-id="tts-voice"]');
     if (!sel) return;
     if (this._catalogPromise) await this._catalogPromise;
-    const voices = this._voices || [];
+    const voices = this._voiceListForMode(this._voices || []);
     this._appendVoiceOptions(sel, voices);
     // 选谁：向导里之前选的 > 功能页当前选的 > 清单第一条（= SDK 默认音色）。
     //
@@ -579,7 +573,8 @@ const TTS = {
     if (!listEl) return;
     const isHiggs = this._isHiggsMode();
     const users = isHiggs
-      ? (this._higgsVoices || []).filter((v) => v.kind === "clone" && v.status === "ready")
+      ? (this._higgsVoices || []).filter((v) => v.kind === "clone"
+          && v.status === "ready" && (v.origin || "user") !== "pack")
       : (voices || []).filter((v) => v.kind === "user");
     if (countEl) countEl.textContent = users.length + " 个";
     listEl.innerHTML = "";
@@ -881,25 +876,10 @@ const TTS = {
     }
   },
 
-  // SDK 里「方言音色 + 语种 auto/chinese」会把语言 id 锁成该方言 ——
-  // 不说清楚,用户选了 auto 却听到四川话,看着像 bug。
-  // 其余情况不提示 —— 少说两句比解释一堆更好。
   _updateVoiceHint() {
     const hintEl = document.getElementById("tts-voice-hint");
     if (!hintEl) return;
-    if (this._isHiggsMode()) {
-      hintEl.textContent = "";
-      return;
-    }
-    const voice = this._selectedVoice();
-    const langEl = document.getElementById("tts-language");
-    const lang = langEl ? langEl.value : "auto";
-    if (voice.dialect && (lang === "auto" || lang === "chinese")) {
-      const d = DIALECT_LABELS[voice.dialect] || voice.dialect;
-      hintEl.textContent = `「${voice.label}」自带${d}：语种 ${lang} 会锁定为${d}，改选其它语种可解除。`;
-    } else {
-      hintEl.textContent = "";
-    }
+    hintEl.textContent = "";
   },
 
   async refresh() {
@@ -1130,8 +1110,7 @@ const TTS = {
       const emo = this._selectedEmotion();
       if (emo) payload.instruct = "<|emotion:" + emo + "|>";
     } else if (voice.id) {
-      if (voice.kind === "builtin") payload.speaker = voice.id;
-      else payload.ref_speaker = voice.id;
+      payload.ref_speaker = voice.id;
     }
     // 网络异常单独 catch —— 卡片自己的错误（_startError）不能再被包一层，
     // 否则状态行里会出现 "提交失败: WizardSnapshotError:start_failed:…"。
@@ -1240,7 +1219,7 @@ const TTS = {
     meta.className = "vd-event-meta";
     [
       whenStr,
-      it.speaker || "--",
+      it.ref_speaker || "--",
       (it.audio_sec || 0).toFixed(2) + "s",
       (it.frames || 0) + " 帧",
     ].forEach((txt) => {

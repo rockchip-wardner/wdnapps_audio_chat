@@ -859,12 +859,9 @@ class InterpStartPayload(BaseModel):
     gate: Optional[str] = None
     #: 目标语（provider 的语言 key，如 "zh-CN"）
     target_lang: Optional[str] = None
-    #: **内置音色**（SDK 的 SPK_ID，如 serena / vivian）。
+    #: 遗留字段：非空 ⇒ 400。
     speaker: Optional[str] = None
-    #: **参考音色**（voice-clone，如 news_female / baby_girl）——
-    #: 本板只有这类音色 ⇒ 面板选中参考音色时走这里。
-    #:
-    #: ⚠️ **和 ``speaker`` 是两个不同的 SDK 参数**，混用 ⇒ 音色不生效。
+    #: 参考音色（voice-clone，如 news_female / baby_girl）
     ref_speaker: Optional[str] = None
     #: 音量 0.0–1.0
     volume: Optional[float] = None
@@ -884,6 +881,7 @@ class InterpSettingsPayload(BaseModel):
     mode: Optional[str] = None
     gate: Optional[str] = None
     target_lang: Optional[str] = None
+    #: 遗留字段：非空 ⇒ 400。
     speaker: Optional[str] = None
     #: 参考音色（voice-clone）—— 见 :class:`InterpStartPayload` 的说明。
     ref_speaker: Optional[str] = None
@@ -937,7 +935,7 @@ async def get_interp_languages() -> dict:
 async def post_interp_start(payload: Optional[InterpStartPayload] = Body(None)) -> dict:
     """起同传。
 
-    Body: ``{mode, gate, target_lang, speaker, volume, source}``
+    Body: ``{mode, gate, target_lang, ref_speaker, volume, source}``
     ⇒ ``{ok, mode, gate, source, tts, ...}``
 
     ⚠️ **同传只对麦克风两种来源开放**（2026-11-26 用户要求）——
@@ -949,6 +947,9 @@ async def post_interp_start(payload: Optional[InterpStartPayload] = Body(None)) 
     from wdnapps_audio_chat.cards.qwen3_asr.interp import get_interp_engine
 
     data = payload or InterpStartPayload()
+    if (data.speaker or "").strip():
+        raise HTTPException(status_code=400,
+                            detail="内置音色已移除，请改用 ref_speaker")
     source = (data.source or "live").strip()
     if source in ("file", "video"):
         raise HTTPException(
@@ -966,7 +967,6 @@ async def post_interp_start(payload: Optional[InterpStartPayload] = Body(None)) 
         # None 的意思是「这次不改」⇒ 引擎**保留**面板上已经选好的值。
         # （之前写死 ``or ""`` ⇒ start 请求没带音色字段时会把用户选的
         # 音色抹掉 ⇒ 每句话音色都不一样。）
-        speaker=data.speaker,
         ref_speaker=data.ref_speaker,
         volume=data.volume,
         source=data.source or "live",
@@ -1040,11 +1040,13 @@ async def post_interp_settings(payload: Optional[InterpSettingsPayload] = Body(N
     from wdnapps_audio_chat.cards.qwen3_asr.interp import get_interp_engine
 
     data = payload or InterpSettingsPayload()
+    if (data.speaker or "").strip():
+        raise HTTPException(status_code=400,
+                            detail="内置音色已移除，请改用 ref_speaker")
     status = get_interp_engine().settings(
         mode=data.mode,
         gate=data.gate,
         target_lang=data.target_lang,
-        speaker=data.speaker,
         ref_speaker=data.ref_speaker,
         volume=data.volume,
     )
@@ -1087,12 +1089,9 @@ class DubStartPayload(BaseModel):
     path: str = ""
     #: 目标语言（provider 的语言 key，如 "zh-CN"）
     target_lang: str = ""
-    #: **内置音色**（SDK 的 SPK_ID）。
+    #: 遗留字段：非空 ⇒ 400。
     speaker: Optional[str] = None
-    #: **参考音色**（voice-clone）—— 本板只有这类音色 ⇒ 面板选中参考
-    #: 音色时走这里。
-    #:
-    #: ⚠️ **和 ``speaker`` 是两个不同的 SDK 参数**，混用 ⇒ 音色不生效。
+    #: 参考音色（voice-clone）。
     ref_speaker: Optional[str] = None
 
 
@@ -1100,7 +1099,7 @@ class DubStartPayload(BaseModel):
 async def post_dub_start(payload: Optional[DubStartPayload] = Body(None)) -> dict:
     """起一次配音导出。
 
-    Body: ``{kind, path, target_lang, speaker, ref_speaker}``
+    Body: ``{kind, path, target_lang, ref_speaker}``
 
     ⇒ ``{ok, job_id, state, phase, ...}``
 
@@ -1117,6 +1116,9 @@ async def post_dub_start(payload: Optional[DubStartPayload] = Body(None)) -> dic
     )
 
     data = payload or DubStartPayload()
+    if (data.speaker or "").strip():
+        raise HTTPException(status_code=400,
+                            detail="内置音色已移除，请改用 ref_speaker")
     raw = (data.path or "").strip()
     if not raw:
         raise HTTPException(status_code=400, detail="缺少源文件路径")
@@ -1139,7 +1141,6 @@ async def post_dub_start(payload: Optional[DubStartPayload] = Body(None)) -> dic
             kind=kind,
             source_path=str(src),
             target_lang=target,
-            speaker=(data.speaker or ""),
             ref_speaker=(data.ref_speaker or ""),
         )
     except DubBusyError as exc:

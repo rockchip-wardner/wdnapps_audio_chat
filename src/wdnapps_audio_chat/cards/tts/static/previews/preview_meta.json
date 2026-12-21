@@ -1,0 +1,73 @@
+{
+  "sentence_template": "欢迎试听音色，这是%s的效果。",
+  "sample_rate": 24000,
+  "voices": {
+    "news_female": {
+      "file": "news_female.wav",
+      "label": "知性女声",
+      "text": "欢迎试听音色，这是知性女声的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 2.88,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 138284,
+      "updated": 1797580811.8298476
+    },
+    "baby_girl": {
+      "file": "baby_girl.wav",
+      "label": "萌娃奶音",
+      "text": "欢迎试听音色，这是萌娃奶音的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 4.38,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 210134,
+      "updated": 1797580817.1151013
+    },
+    "lovely_girl": {
+      "file": "lovely_girl.wav",
+      "label": "甜美萝莉音",
+      "text": "欢迎试听音色，这是甜美萝莉音的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 3.84,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 184364,
+      "updated": 1797580821.3519633
+    },
+    "cool_lady": {
+      "file": "cool_lady.wav",
+      "label": "高冷御姐音",
+      "text": "欢迎试听音色，这是高冷御姐音的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 4.62,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 221654,
+      "updated": 1797580827.695213
+    },
+    "male_announcer": {
+      "file": "male_announcer.wav",
+      "label": "男播音员音",
+      "text": "欢迎试听音色，这是男播音员音的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 3.44,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 165164,
+      "updated": 1797580831.8958657
+    },
+    "uncle_bass": {
+      "file": "uncle_bass.wav",
+      "label": "磁性大叔音",
+      "text": "欢迎试听音色，这是磁性大叔音的效果。",
+      "model_id": "qwen3-tts",
+      "duration_sec": 5.5,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes": 263894,
+      "updated": 1797580838.2167761
+    }
+  },
+  "updated": 1797580838.2181304
+}

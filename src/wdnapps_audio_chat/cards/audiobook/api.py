@@ -1,0 +1,223 @@
+"""有声书 / 播客生成 REST API（挂载在 ``/api/audiobook``）。"""
+from __future__ import annotations
+
+import re
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from wdnapps_audio_chat.cards.audiobook import service as svc
+
+router = APIRouter(tags=["audiobook"])
+
+
+class CreatePayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    scenario: str = "audiobook"
+    text: str = ""
+    upload_id: str = ""
+    owner: str = ""
+    narrator_voice: str = svc.DEFAULT_VOICE
+    multi_voice: bool = False
+    emotion_mode: str = "auto"
+    unified_emotion: str = "contemplation"
+    expressiveness: str = "natural"
+    granularity: str = "run"
+    run_max_chars: int = 450
+    host_a_voice: str = svc.HOST_A_DEFAULT
+    host_b_voice: str = svc.HOST_B_DEFAULT
+    target_minutes: int = 0
+
+
+class VoicesPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    owner: str = ""
+    voices: dict = Field(default_factory=dict)
+
+
+class StopPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    owner: str = ""
+
+
+class SynthPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    owner: str = ""
+
+
+def _http_err(exc: Exception) -> HTTPException:
+    if isinstance(exc, KeyError):
+        return HTTPException(status_code=404, detail=str(exc).strip("'\""))
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, RuntimeError):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=500, detail="%s: %s" % (type(exc).__name__, exc))
+
+
+@router.get("/")
+async def get_info() -> dict:
+    return {
+        "card": "audiobook",
+        "title": "有声书生成",
+        "license_note": "版权提示：Higgs Audio v3 模型采用 boson-higgs-audio-v3-research-and-non-commercial-license（研究与非商业用途许可），仅限研究与非商业用途，禁止商业使用。如需商业授权，请联系 contact@boson.ai；详见 https://huggingface.co/bosonai/higgs-audio-v3-tts-4b/blob/main/LICENSE",
+        "tts_model_id": svc.TTS_MODEL_ID,
+        "higgs_running": svc._higgs_running(),
+    }
+
+
+@router.get("/voices")
+async def get_voices() -> dict:
+    return {"voices": svc.list_voices()}
+
+
+@router.get("/voices/{voice_id}/preview")
+async def get_voice_preview(voice_id: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voice_id or ""):
+        raise HTTPException(status_code=400, detail="音色名不合法")
+    p = svc.voice_preview_path(voice_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="该音色没有试听样例")
+    return FileResponse(str(p), media_type="audio/wav")
+
+
+@router.get("/emotions")
+async def get_emotions() -> dict:
+    return {
+        "emotions": [{"id": e, "label": svc.EMOTION_LABELS.get(e, e)} for e in svc.EMOTIONS],
+        "prosodies": [{"id": p, "label": svc.PROSODY_LABELS.get(p, p)} for p in svc.PROSODIES],
+        "default_emotion": svc.DEFAULT_EMOTION,
+    }
+
+
+@router.get("/estimate")
+async def get_estimate(chars: int = 0, scenario: str = "audiobook",
+                       granularity: str = "run", run_max_chars: int = 450,
+                       multi_voice: bool = False) -> dict:
+    return svc.estimate(chars, scenario=scenario, granularity=granularity,
+                        run_max_chars=run_max_chars, multi_voice=multi_voice)
+
+
+@router.post("/jobs/upload")
+async def post_upload(file: UploadFile = File(...)) -> dict:
+    data = await file.read()
+    try:
+        return svc.save_upload(file.filename or "", data)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs")
+async def post_create(payload: CreatePayload) -> dict:
+    try:
+        job = svc.create_job(payload.model_dump())
+        return {"ok": True, "job": job}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs")
+async def get_jobs() -> dict:
+    return {"jobs": svc.list_jobs()}
+
+
+@router.get("/jobs/{job_id}")
+async def get_job(job_id: str) -> dict:
+    try:
+        return {"job": svc.get_job(job_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_job(job_id: str) -> dict:
+    try:
+        ok = svc.delete_job(job_id)
+        return {"ok": ok}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/script")
+async def post_script(job_id: str) -> dict:
+    try:
+        return svc.start_analysis(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/script")
+async def get_script(job_id: str) -> dict:
+    try:
+        return {"script": svc.get_script(job_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/voices")
+async def post_voices(job_id: str, payload: VoicesPayload) -> dict:
+    try:
+        return svc.update_voices(job_id, {"voices": payload.voices})
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/synthesize")
+async def post_synthesize(job_id: str, payload: SynthPayload) -> dict:
+    try:
+        return svc.start_synthesis(job_id, owner=payload.owner)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/stop")
+async def post_stop(job_id: str, payload: StopPayload) -> dict:
+    try:
+        return svc.stop_job(job_id, owner=payload.owner)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/merge")
+async def post_merge(job_id: str) -> dict:
+    try:
+        return svc.merge_job(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/files")
+async def get_files(job_id: str) -> dict:
+    try:
+        svc._load_job(job_id)
+        return {"files": svc._list_files(job_id),
+                "report": svc.get_report(job_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/report")
+async def get_report(job_id: str) -> dict:
+    try:
+        return {"report": svc.get_report(job_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/audio/{name}")
+async def get_audio(job_id: str, name: str):
+    if not re.match(r"^(ch\d{3}|merged)\.mp3$", name or ""):
+        raise HTTPException(status_code=400, detail="文件名非法")
+    from pathlib import Path
+    try:
+        svc._safe_job_id(job_id)
+        svc._load_job(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+    p = Path(svc._job_dir(job_id)) / "audio" / name
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(str(p), media_type="audio/mpeg", filename=name)

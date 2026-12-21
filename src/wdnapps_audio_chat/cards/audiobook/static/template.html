@@ -1,0 +1,287 @@
+      <section id="page-audiobook" class="page hidden" data-page="audiobook" data-job-state="idle">
+        <header class="page-header">
+          <h2>有声书生成</h2>
+          <div class="header-meta">
+            <span class="collected-at" id="ab-status-line">空闲</span>
+            <button class="wizard-mode-btn" data-wizard-mode data-page-id="audiobook">向导模式</button>
+          </div>
+        </header>
+
+        <div id="ab-higgs-license-notice" class="tts-banner tts-banner-error" role="alert">
+          <span class="tts-banner-icon" aria-hidden="true">⚠</span>
+          <span class="tts-banner-text">
+            <strong>版权提示：</strong>Higgs Audio v3 模型采用
+            <code>boson-higgs-audio-v3-research-and-non-commercial-license</code>
+            （研究与非商业用途许可），<strong>仅限研究与非商业用途，禁止商业使用</strong>。
+            如需商业授权，请联系 <a href="mailto:contact@boson.ai">contact@boson.ai</a>；
+            详见 <a href="https://huggingface.co/bosonai/higgs-audio-v3-tts-4b/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">模型 LICENSE</a>。
+          </span>
+        </div>
+
+        <div class="ab-workspace">
+          <div class="ab-col-left">
+            <section class="ab-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16"/><path d="M6.5 7.5v9"/><path d="M17.5 7.5v9"/><path d="M3 10.5v3"/><path d="M21 10.5v3"/></svg>
+                  </span>
+                  <h3>新建任务</h3>
+                </div>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-section">
+                  <div class="ab-label">场景</div>
+                  <div class="ab-scenario-cards" id="ab-scenario-cards" role="group" aria-label="场景">
+                    <button type="button" class="ab-scenario-card" data-scenario="audiobook" aria-pressed="false">
+                      <span class="ab-scenario-ico">
+                        <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M8.5 7.5h7"/><path d="M8.5 11h5"/></svg>
+                      </span>
+                      <span class="ab-scenario-name">有声小说</span>
+                      <span class="ab-scenario-desc">文字转有声书，保留情绪</span>
+                    </button>
+                    <button type="button" class="ab-scenario-card" data-scenario="podcast" aria-pressed="false">
+                      <span class="ab-scenario-ico">
+                        <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/><path d="M8.5 21h7"/></svg>
+                      </span>
+                      <span class="ab-scenario-name">播客对谈</span>
+                      <span class="ab-scenario-desc">按标识分配主持人与嘉宾</span>
+                    </button>
+                  </div>
+                  <select id="ab-scenario" class="ab-sr" aria-label="场景">
+                    <option value="audiobook" selected>有声小说</option>
+                    <option value="podcast">播客对谈</option>
+                  </select>
+                </div>
+
+                <div class="ab-section">
+                  <div class="ab-label-row">
+                    <span class="ab-label">正文</span>
+                    <span class="ab-char-count" id="ab-char-count">0 字</span>
+                  </div>
+                  <div class="ab-mode-tabs" id="ab-mode-tabs" role="tablist" aria-label="输入方式">
+                    <button type="button" class="ab-mode-tab" data-mode="paste" role="tab" aria-selected="false">粘贴文本</button>
+                    <button type="button" class="ab-mode-tab" data-mode="upload" role="tab" aria-selected="false">上传文件</button>
+                  </div>
+                  <select id="ab-input-mode" class="ab-sr" aria-label="输入方式">
+                    <option value="paste" selected>粘贴文本</option>
+                    <option value="upload">上传 .txt / .md</option>
+                  </select>
+                  <div class="ab-pane" data-pane="paste">
+                    <textarea id="ab-text" class="ab-textarea" rows="9" placeholder="粘贴小说正文或采访稿，或点击下方「载入演示文本」…"></textarea>
+                  </div>
+                  <div class="ab-pane hidden" data-pane="upload">
+                    <input type="file" id="ab-file" class="ab-sr" accept=".txt,.md,.markdown" />
+                    <div class="ab-dropzone" id="ab-dropzone" tabindex="0" role="button" aria-label="选择或拖入文件">
+                      <svg class="ab-ico ab-drop-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5"/><path d="M7.5 9.5L12 5l4.5 4.5"/><path d="M4 16.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5"/></svg>
+                      <span class="ab-drop-title">拖入文件，或点击选择</span>
+                      <span class="ab-hint" id="ab-upload-hint">支持 .txt / .md，自动识别 UTF-8 / GB18030</span>
+                    </div>
+                  </div>
+                  <div class="ab-input-foot">
+                    <span class="ab-file-name" id="ab-file-name"></span>
+                    <button type="button" class="ab-link-btn" id="ab-demo-btn">
+                      <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M18.5 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>
+                      载入演示文本
+                    </button>
+                  </div>
+                </div>
+
+                <div class="ab-section">
+                  <div class="ab-label">基础参数</div>
+                  <div class="ab-fields">
+                    <div class="ab-field" data-scope="audiobook">
+                      <span class="ab-field-label">旁白音色</span>
+                      <div class="ab-voice-row">
+                        <select id="ab-narrator-voice" class="ab-select"></select>
+                        <button type="button" class="ab-btn ab-btn-mini ab-preview-btn" id="ab-narrator-preview-btn" data-preview-select="ab-narrator-voice" title="试听当前音色" aria-label="试听当前音色"><svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg></button>
+                      </div>
+                    </div>
+                    <div class="ab-field ab-field-wide" data-scope="audiobook">
+                      <span class="ab-field-label">多角色配音<span class="ab-field-note">（需对话模型，对白自动区分角色）</span></span>
+                      <label class="ab-switch">
+                        <input type="checkbox" id="ab-multi-voice" />
+                        <span class="ab-switch-track"><span class="ab-switch-thumb"></span></span>
+                        <span class="ab-switch-text">开启多角色</span>
+                      </label>
+                    </div>
+                    <div class="ab-field" data-scope="podcast">
+                      <span class="ab-field-label">主持 A 音色</span>
+                      <div class="ab-voice-row">
+                        <select id="ab-host-a-voice" class="ab-select"></select>
+                        <button type="button" class="ab-btn ab-btn-mini ab-preview-btn" id="ab-host-a-preview-btn" data-preview-select="ab-host-a-voice" title="试听当前音色" aria-label="试听当前音色"><svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg></button>
+                      </div>
+                    </div>
+                    <div class="ab-field" data-scope="podcast">
+                      <span class="ab-field-label">主持 B 音色</span>
+                      <div class="ab-voice-row">
+                        <select id="ab-host-b-voice" class="ab-select"></select>
+                        <button type="button" class="ab-btn ab-btn-mini ab-preview-btn" id="ab-host-b-preview-btn" data-preview-select="ab-host-b-voice" title="试听当前音色" aria-label="试听当前音色"><svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg></button>
+                      </div>
+                    </div>
+                    <label class="ab-field" data-scope="podcast">
+                      <span class="ab-field-label">目标时长（分钟，0 为不限）</span>
+                      <input type="number" id="ab-target-minutes" class="ab-input" min="0" max="600" value="0" />
+                    </label>
+                    <div class="ab-field ab-field-wide" data-scope="podcast">
+                      <span class="ab-hint">稿子需带说话人标识（如“主持人：”“嘉宾：”）；识别不到标识时整篇按主持人 A 朗读。</span>
+                    </div>
+                  </div>
+
+                  <div class="ab-field ab-field-wide">
+                    <span class="ab-field-label">情绪模式</span>
+                    <div class="ab-segmented" id="ab-emotion-seg" role="group" aria-label="情绪模式">
+                      <button type="button" class="ab-seg-btn" data-emotion-mode="auto" aria-pressed="false">自动<span class="ab-seg-sub">LLM 逐句</span></button>
+                      <button type="button" class="ab-seg-btn" data-emotion-mode="unified" aria-pressed="false">统一<span class="ab-seg-sub">整篇同一种</span></button>
+                      <button type="button" class="ab-seg-btn" data-emotion-mode="manual" aria-pressed="false">手动<span class="ab-seg-sub">指定情绪</span></button>
+                    </div>
+                    <select id="ab-emotion-mode" class="ab-sr" aria-label="情绪模式">
+                      <option value="auto" selected>自动（LLM 逐句分配）</option>
+                      <option value="unified">统一情绪</option>
+                      <option value="manual">手动（统一情绪）</option>
+                    </select>
+                  </div>
+
+                  <div class="ab-field ab-field-wide" id="ab-unified-emotion-wrap">
+                    <span class="ab-field-label">统一情绪</span>
+                    <select id="ab-unified-emotion" class="ab-sr" aria-label="统一情绪"></select>
+                    <div class="ab-emotion-chips" id="ab-emotion-chips" role="group" aria-label="统一情绪"></div>
+                  </div>
+                </div>
+
+                <details class="ab-advanced" id="ab-advanced">
+                  <summary>
+                    <span class="ab-adv-title">高级设置</span>
+                    <span class="ab-adv-desc">表现力 · 合成粒度 · 单请求字数</span>
+                    <svg class="ab-ico ab-adv-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+                  </summary>
+                  <div class="ab-fields ab-fields-adv">
+                    <label class="ab-field">
+                      <span class="ab-field-label">表现力</span>
+                      <select id="ab-expressiveness" class="ab-select">
+                        <option value="restrained">克制</option>
+                        <option value="natural" selected>自然</option>
+                        <option value="exaggerated">夸张</option>
+                      </select>
+                    </label>
+                    <label class="ab-field">
+                      <span class="ab-field-label">合成粒度</span>
+                      <select id="ab-granularity" class="ab-select">
+                        <option value="run" selected>按段落合并（快）</option>
+                        <option value="sentence">逐句（情绪最准，慢）</option>
+                      </select>
+                    </label>
+                    <label class="ab-field">
+                      <span class="ab-field-label">单请求合并字数</span>
+                      <input type="number" id="ab-run-max-chars" class="ab-input" min="80" max="900" value="450" />
+                    </label>
+                  </div>
+                </details>
+
+                <div class="ab-estimate-bar">
+                  <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>
+                  <span id="ab-estimate">预估：—</span>
+                </div>
+                <div class="ab-actions">
+                  <button type="button" class="ab-btn ab-btn-primary" id="ab-create-btn">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
+                    创建任务并分析脚本
+                  </button>
+                  <button type="button" class="ab-btn ab-btn-accent" id="ab-synth-btn" disabled>
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+                    开始合成
+                  </button>
+                  <button type="button" class="ab-btn ab-btn-ghost" id="ab-stop-btn" disabled><span class="ab-stop-ico" aria-hidden="true"></span>停止</button>
+                  <button type="button" class="ab-btn ab-btn-ghost ab-btn-danger" id="ab-clear-btn" disabled>清空任务</button>
+                </div>
+                <div class="ab-hint-line" id="ab-hint">就绪</div>
+              </div>
+            </section>
+          </div>
+
+          <div class="ab-col-right">
+            <section class="ab-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17l4-5 4 3 4-7 4 4"/><path d="M4 20h16"/></svg>
+                  </span>
+                  <h3>任务进度</h3>
+                </div>
+                <span class="ab-status-pill" id="ab-job-status" data-state="idle">空闲</span>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-job-meta" id="ab-job-meta"></div>
+                <div class="ab-progress-row">
+                  <div class="ab-progress"><div class="ab-progress-bar" id="ab-progress-bar"></div></div>
+                  <span class="ab-progress-pct" id="ab-progress-pct">0%</span>
+                </div>
+                <div class="ab-progress-text" id="ab-progress-text">尚未创建任务</div>
+                <div class="ab-banner ab-banner-warn hidden" id="ab-degrade-banner"></div>
+                <div class="ab-error hidden" id="ab-error-line"></div>
+              </div>
+            </section>
+
+            <div class="ab-empty-state" id="ab-empty-state">
+              <span class="ab-empty-ico">
+                <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3v3"/><path d="M12 18v3"/><path d="M3 12h3"/><path d="M18 12h3"/></svg>
+              </span>
+              <div class="ab-empty-title">还没有任务</div>
+              <div class="ab-empty-text">在左侧粘贴文本或点「载入演示文本」，两步就能听到成品。</div>
+              <div class="ab-empty-steps">
+                <span class="ab-empty-step"><span class="ab-step-num">1</span>选择场景与正文</span>
+                <span class="ab-empty-step"><span class="ab-step-num">2</span>创建任务并分析脚本</span>
+                <span class="ab-empty-step"><span class="ab-step-num">3</span>开始合成，在线试听与下载</span>
+              </div>
+            </div>
+
+            <section class="ab-card hidden" id="ab-script-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><circle cx="17" cy="9" r="2.4"/><path d="M16 14.2a4.6 4.6 0 0 1 4.5 4.8"/></svg>
+                  </span>
+                  <h3>角色与情绪</h3>
+                </div>
+                <button type="button" class="ab-btn ab-btn-mini" id="ab-save-voices-btn">保存映射（会清空已合成进度）</button>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-banner ab-banner-warn hidden" id="ab-marker-notice"></div>
+                <div class="ab-stat-chips" id="ab-script-stats"></div>
+                <div class="ab-hint" id="ab-script-summary"></div>
+                <div class="ab-table-wrap">
+                  <table class="ab-table" id="ab-voices-table"></table>
+                </div>
+                <div class="ab-emotion-dist" id="ab-emotion-dist"></div>
+              </div>
+            </section>
+
+            <section class="ab-card hidden" id="ab-files-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><rect x="3" y="13" width="4" height="6" rx="1.5"/><rect x="17" y="13" width="4" height="6" rx="1.5"/><path d="M19 19a3 3 0 0 1-3 3h-3"/></svg>
+                  </span>
+                  <h3>成品</h3>
+                </div>
+                <button type="button" class="ab-btn ab-btn-mini" id="ab-merge-btn">合并整本</button>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-stat-chips" id="ab-report-summary"></div>
+                <div class="ab-player-wrap">
+                  <audio id="ab-player" controls preload="metadata"></audio>
+                  <div class="ab-player-caption" id="ab-player-caption"></div>
+                </div>
+                <div class="ab-files-empty hidden" id="ab-files-empty">暂无成品音频</div>
+                <ul class="ab-files-list" id="ab-files-list"></ul>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <details class="ab-debug" id="ab-debug">
+          <summary>调试信息</summary>
+          <pre class="ab-debug-pre" id="data-audiobook"></pre>
+        </details>
+        <audio id="ab-voice-preview-audio" preload="none" class="hidden"></audio>
+      </section>

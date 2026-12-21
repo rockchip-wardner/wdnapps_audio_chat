@@ -807,8 +807,7 @@ const Qwen3Asr = {
     mode: "steady",      // 切句档位：fast | steady
     gate: "now",         // 播放时机：now | follow
     targetLang: "zh-CN", // 目标语言（provider 的语言 key）
-    speaker: "",         // 内置音色（SDK 的 SPK_ID）
-    refSpeaker: "",      // 参考音色（voice-clone）—— 本板只有这类可用
+    refSpeaker: "",      // 参考音色（voice-clone）
     gateTouched: false,  // 用户**自己**选过播放时机吗（没选过才用默认）
     // ⚠️ **默认 0.01（1%）**（2026-11-30 用户定案）——
     // 同传的默认音量：**所有板载播放一律 1%**（产品默认与测试播放同一条）。
@@ -838,7 +837,7 @@ const Qwen3Asr = {
     //    否则用户在向导里选的朗读语言 / 音色会被无声地冲回默认值。
     wizardOn: false,      // 向导里勾了「开启同声传译」
     wizardLang: "",       // 向导里选的朗读语言（"" = 跟随翻译目标语言）
-    wizardVoice: "",      // 向导里选的音色（"kind:id"，kind = ref | builtin）
+    wizardVoice: "",      // 向导里选的音色（"kind:id"）
     // ---- 同传的逐句结果（2026-11-25 新增）----
     // ⚠️ **Map 而不是数组** —— 查找要按 ``index``（后端给的句号）⇒ 数组
     //    查找是 O(n) ⇒ 长音频几千句时每来一帧都要扫一遍 ⇒ O(n²)。
@@ -864,8 +863,7 @@ const Qwen3Asr = {
    */
   _dub: {
     targetLang: "",       // 目标语言（provider 的语言 key）
-    speaker: "",          // 内置音色（SDK 的 SPK_ID）
-    refSpeaker: "",       // 参考音色（voice-clone）—— 本板只有这类可用
+    refSpeaker: "",       // 参考音色（voice-clone）
     running: false,       // 导出作业在跑吗
     state: "",            // 后端回的状态（idle/running/done/error/stopped）
     phase: "",            // 人话状态（「识别中」…）
@@ -1167,20 +1165,9 @@ const Qwen3Asr = {
       this._interpSettings({ target_lang: e.target.value });
     });
     $("asr-interp-speaker")?.addEventListener("change", (e) => {
-      // ⚠️ **音色分两类，必须分开传给后端**：
-      // * ``kind === "ref"``     ⇒ **参考音色**（voice-clone）⇒ ``ref_speaker``；
-      // * ``kind === "builtin"`` ⇒ **内置音色**（SDK 的 SPK_ID）⇒ ``speaker``。
-      //
-      // ⇒ 混用 ⇒ SDK 打印「not in SPK_ID, skipping」⇒ **没有音色条件**
-      // ⇒ 模型每次自由发挥 ⇒ **每句话音色都不一样**（用户实测报的现象）。
       const id = e.target.value || "";
-      const kind = e.target.dataset.kind === "builtin" ? "builtin" : "ref";
-      this._interp.speaker = (kind === "builtin") ? id : "";
-      this._interp.refSpeaker = (kind === "ref") ? id : "";
-      this._interpSettings({
-        speaker: this._interp.speaker,
-        ref_speaker: this._interp.refSpeaker,
-      });
+      this._interp.refSpeaker = id;
+      this._interpSettings({ ref_speaker: this._interp.refSpeaker });
     });
     $("asr-interp-volume")?.addEventListener("change", (e) => {
       // ⚠️ **别用 `|| 10` 这种写法** —— 音量 0（静音）是合法值，
@@ -6212,13 +6199,11 @@ const Qwen3Asr = {
         voices.forEach((v) => {
           const opt = document.createElement("option");
           const id = v.id || "";
-          // ⚠️ **音色类别必须带上** —— 参考音色（voice-clone）和内置音色
-          //    是**两个不同的 SDK 参数** ⇒ 混用 ⇒ 音色不生效。
-          //    ⇒ 值里带前缀（``kind:id``），回填时据此拆成两个参数。
-          const kind = v.kind === "builtin" ? "builtin" : "ref";
+          // 值格式 kind:id
+          const kind = v.kind === "user" ? "user" : "ref";
           opt.value = kind + ":" + id;
           // ⚠️ 板端**没有符号字体** ⇒ 只用普通汉字。
-          opt.textContent = (kind === "ref" ? "参考音色 " : "内置音色 ") + id;
+          opt.textContent = (kind === "ref" ? "参考音色 " : "自定义音色 ") + id;
           voiceSel.appendChild(opt);
         });
         const want = this._dub.wizardVoice || "";
@@ -6227,10 +6212,8 @@ const Qwen3Asr = {
           voiceSel.selectedIndex = 0;
           this._dub.wizardVoice = voiceSel.options[0].value;
         }
-        // ⚠️ **默认用参考音色**（本板只有这类能出声）⇒ 内置音色排前面时
-        // 也不能选它。
         const firstRef = voices.find((v) => (v.kind || "ref") === "ref");
-        if (firstRef) {
+        if (!want && firstRef) {
           voiceSel.value = "ref:" + firstRef.id;
           this._dub.wizardVoice = voiceSel.value;
         }
@@ -6464,24 +6447,17 @@ const Qwen3Asr = {
         voices.forEach((v) => {
           const opt = document.createElement("option");
           const id = v.id || "";
-          // ⚠️ **标明音色类别** —— 参考音色和内置音色是**两个不同的 SDK
-          // 参数** ⇒ 用户看得见自己选的是哪一类 ⇒ 也不会传错。
-          // （板端**没有符号字体** ⇒ 只用普通汉字，不用分隔符。）
-          const kind = v.kind === "builtin" ? "builtin" : "ref";
-          opt.dataset.kind = kind;
+          const kind = v.kind === "user" ? "user" : "ref";
           opt.value = id;
-          opt.textContent = (kind === "ref" ? "参考音色 " : "内置音色 ") + id;
+          opt.textContent = (kind === "ref" ? "参考音色 " : "自定义音色 ") + id;
           spk.appendChild(opt);
         });
-        // ⚠️ 默认选中**当前生效**的那个（参考音色优先 —— 本板只有这类可用）
-        const want = this._interp.refSpeaker || this._interp.speaker;
+        // 默认选中当前生效的那个
+        const want = this._interp.refSpeaker;
         if (want) spk.value = want;
         if (!want && spk.options.length) {
           spk.selectedIndex = 0;
-          const opt = spk.options[0];
-          const kind = opt.dataset.kind === "builtin" ? "builtin" : "ref";
-          this._interp.speaker = (kind === "builtin") ? opt.value : "";
-          this._interp.refSpeaker = (kind === "ref") ? opt.value : "";
+          this._interp.refSpeaker = spk.options[0].value;
         }
       } catch (e) {
         console.warn("[qwen3-asr] 同传音色拉取失败:", e);
@@ -6529,8 +6505,6 @@ const Qwen3Asr = {
       // ⇒ 这里**不信任本地残留值**：用户没显式选过 ⇒ 媒体源一律「跟播放」。
       gate: this._interpStartGate(),
       target_lang: this._interp.targetLang,
-      // ⚠️ 内置音色 / 参考音色**分开传**（两个不同的 SDK 参数）
-      speaker: this._interp.speaker,
       ref_speaker: this._interp.refSpeaker,
       volume: this._interp.volume,
       source: this._interpSource(),
@@ -7928,14 +7902,13 @@ const Qwen3Asr = {
         voiceSel.innerHTML = "";
         voices.forEach((v) => {
           const o = document.createElement("option");
-          const kind = v.kind || "ref";
+          const kind = v.kind === "user" ? "user" : "ref";
           o.value = kind + ":" + v.id;
-          const tag = kind === "builtin" ? "内置" : (kind === "user" ? "自定义" : "参考");
+          const tag = kind === "user" ? "自定义" : "参考";
           o.textContent = (v.name || v.id) + "（" + tag + "）";
           voiceSel.appendChild(o);
         });
-        // ⚠️ 默认用「参考音色」的第一条 —— 本板**只有**参考音色能用
-        // （内置音色 SDK 会打印「not in SPK_ID, skipping」⇒ 音色不生效）。
+        // 默认用参考音色的第一条
         const firstRef = voices.find((v) => (v.kind || "ref") === "ref");
         voiceSel.value = firstRef ? "ref:" + firstRef.id
                                   : (voices[0] ? "ref:" + voices[0].id : "");
@@ -7949,24 +7922,12 @@ const Qwen3Asr = {
     }
   },
 
-  /**
-   * 音色选择框的值（``kind:id``）⇒ 拆成**两个不同的 SDK 参数**。
-   *
-   * ⚠️ **混用 ⇒ 音色不生效**（SDK 打印「not in SPK_ID, skipping」⇒
-   * 每句话音色都不一样）—— 与同传面板同一坑。
-   */
+  /** 音色选择框的值（kind:id）⇒ 取 id 存进 refSpeaker。 */
   _dubSetVoice(value) {
     const v = String(value || "");
     const idx = v.indexOf(":");
-    const kind = idx >= 0 ? v.slice(0, idx) : "ref";
     const vid = idx >= 0 ? v.slice(idx + 1) : v;
-    if (kind === "builtin") {
-      this._dub.speaker = vid;
-      this._dub.refSpeaker = "";
-    } else {
-      this._dub.refSpeaker = vid;
-      this._dub.speaker = "";
-    }
+    this._dub.refSpeaker = vid;
   },
 
   /** 配音导出用的源（设备端路径优先 —— 上传的先传上去）。 */
@@ -8073,7 +8034,6 @@ const Qwen3Asr = {
           kind: this._source === "video" ? "video" : "audio",
           path: path,
           target_lang: target,
-          speaker: this._dub.speaker,
           ref_speaker: this._dub.refSpeaker,
         }),
       });
@@ -8943,18 +8903,10 @@ window.ImApp_qwen3_asr.applyWizardSnapshot = async function (opts) {
   if (interpOn) {
     const vw = String(o.interpVoice || "").trim();
     if (vw) {
-      // ⚠️ 值是 ``kind:id`` —— 参考音色 / 内置音色是**两个不同的 SDK
-      //    参数** ⇒ 必须拆开传，混用 ⇒ 音色不生效。
+      // 值是 kind:id
       const idx = vw.indexOf(":");
-      const kind = idx >= 0 ? vw.slice(0, idx) : "ref";
       const vid = idx >= 0 ? vw.slice(idx + 1) : vw;
-      if (kind === "builtin") {
-        Qwen3Asr._interp.speaker = vid;
-        Qwen3Asr._interp.refSpeaker = "";
-      } else {
-        Qwen3Asr._interp.refSpeaker = vid;
-        Qwen3Asr._interp.speaker = "";
-      }
+      Qwen3Asr._interp.refSpeaker = vid;
     }
     if (interpLang) Qwen3Asr._interp.targetLang = interpLang;
   }

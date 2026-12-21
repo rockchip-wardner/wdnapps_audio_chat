@@ -37,8 +37,6 @@ from fastapi.responses import FileResponse
 
 from wdnapps_audio_chat.cards.tts.service import (
     HIGGS_CLONE_SUBDIR,
-    HIGGS_DEFAULT_VOICE,
-    HIGGS_VOICE_IDS,
     PLAY_BOTH,
     PLAY_DEVICE,
     PLAY_TARGETS,
@@ -47,6 +45,8 @@ from wdnapps_audio_chat.cards.tts.service import (
     VOICE_PREVIEW_DIR,
     default_ref_speaker,
     get_session,
+    higgs_default_voice,
+    higgs_preview_path,
     higgs_voice_catalog,
     higgs_voice_ref_path,
     voice_catalog,
@@ -116,6 +116,17 @@ async def tts_voice_preview(name: str):
         raise HTTPException(status_code=400, detail="音色名不合法")
     path = VOICE_PREVIEW_DIR / (name + ".wav")
     if not path.is_file():
+        raise HTTPException(status_code=404, detail="该音色没有试听样例")
+    return FileResponse(str(path), media_type="audio/wav")
+
+
+@router.get("/higgs/voice-preview/{name}")
+async def tts_higgs_voice_preview(name: str):
+    """Higgs 音色试听样例（WAV）；目录与有声书卡共用。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise HTTPException(status_code=400, detail="音色名不合法")
+    path = higgs_preview_path(name)
+    if path is None:
         raise HTTPException(status_code=404, detail="该音色没有试听样例")
     return FileResponse(str(path), media_type="audio/wav")
 
@@ -267,10 +278,7 @@ async def _register_voice(voice_name: str, blob: bytes, source: str) -> dict:
             detail=f"音色「{voice_name}」已存在，换个名字，或先把它删掉",
         )
 
-    # 和内置/参考音色重名同理：同一个名字只能指一个音色。
-    # SDK 那边只挡了内嵌参考音色（ref），内置音色（builtin）撞名会
-    # 在下拉里出现两个同名项、还会遮住原来的那个 —— 这里一起挡掉。
-    # 清单拿不到时不挡（别让一次上传因为清单不可用直接失败）。
+    # 与已有音色重名同理；清单拿不到时不挡。
     try:
         catalog = voice_catalog(get_session().model_dir)
     except Exception:  # noqa: BLE001
@@ -279,7 +287,7 @@ async def _register_voice(voice_name: str, blob: bytes, source: str) -> dict:
         if v.get("id") == voice_name and v.get("kind") != "user":
             raise HTTPException(
                 status_code=409,
-                detail=f"音色「{voice_name}」与内置音色重名，换个名字",
+                detail=f"音色「{voice_name}」与已有音色重名，换个名字",
             )
 
     wav_path = voices_root / f"{voice_name}.wav"
@@ -921,8 +929,8 @@ def _higgs_convert_ref_src(src_path: Path, dst_path: Path, ref_seconds: int) -> 
 
 
 def _higgs_available_voice_ids() -> list:
-    """Higgs 可选音色 id：固定 6 音色 + 已就绪的用户克隆音色。"""
-    ids = list(HIGGS_VOICE_IDS)
+    """Higgs 可选音色 id：注册表里已就绪的音色（音色包 + 用户克隆）。"""
+    ids: list = []
     try:
         for v in higgs_voice_catalog().get("voices", []):
             if v.get("kind") != "clone" or v.get("status") != "ready":
@@ -960,10 +968,6 @@ def _higgs_register(voice_name: str, blob: bytes, source: str,
         raise HTTPException(
             status_code=409,
             detail=f"音色「{voice_name}」已存在，换个名字，或先把它删掉")
-    if voice_name in HIGGS_VOICE_IDS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"「{voice_name}」是预设音色的名字，请换一个")
     ext = (ext if ext is not None else Path(source or "").suffix).lower()
     if ext not in _HIGGS_ALLOWED_EXT:
         raise HTTPException(
@@ -1048,6 +1052,9 @@ def _higgs_register(voice_name: str, blob: bytes, source: str,
         "ref_seconds": int(ref_seconds),
         "source": source or f"{voice_name}.wav",
         "created": time.time(),
+        "origin": "user",
+        "label": voice_name,
+        "group": "我的克隆音色",
     }
     _ref_text = str(ref_text or "").strip()
     if _ref_text:
@@ -1076,7 +1083,7 @@ def _higgs_register(voice_name: str, blob: bytes, source: str,
 
 @router.get("/higgs/voices")
 async def tts_higgs_voices() -> dict:
-    """Higgs 克隆音色清单（固定 6 音色仍从 /voices 取）。"""
+    """Higgs 音色清单（注册表即唯一音色源：音色包 + 用户克隆）。"""
     return higgs_voice_catalog()
 
 
@@ -1161,23 +1168,29 @@ async def tts_higgs_voice_record_from_board(
 
 @router.delete("/higgs/voices/{name}")
 async def tts_higgs_voice_delete(name: str) -> dict:
-    """删除一个 Higgs 克隆音色（预设不可删；盘上同名文件全部删除）。"""
+    """删除一个 Higgs 用户克隆音色（音色包音色由音色包管理，不可删）。
+
+    盘上同名文件（参考 wav / json）与试听样例一并删除。
+    """
     key = _sanitize_voice_name(name)
-    if key in HIGGS_VOICE_IDS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"「{key}」是预设音色，不能删除（预设随模型目录发布）")
     _v = {v["id"]: v for v in higgs_voice_catalog().get("voices", [])}.get(key)
-    if _v is not None and _v.get("kind") != "clone":
+    if _v is not None and str(_v.get("origin") or "user") == "pack":
         raise HTTPException(
             status_code=400,
-            detail=f"「{key}」是预设音色，不能删除（预设随模型目录发布）")
+            detail=f"「{key}」是音色包音色，不能在这里删除（由音色包管理）")
     root = _higgs_voices_root()
     removed = []
     for p in sorted(root.glob(f"{key}.*")):
         try:
             p.unlink()
             removed.append(p.name)
+        except OSError:
+            pass
+    _pv = higgs_preview_path(key)
+    if _pv is not None:
+        try:
+            _pv.unlink()
+            removed.append(_pv.name)
         except OSError:
             pass
     return {
@@ -1191,8 +1204,8 @@ async def tts_higgs_voice_delete(name: str) -> dict:
 @router.post("/start")
 async def tts_start(payload: Optional[dict] = None) -> dict:
     """Body fields match ``TTSRequest``: ``text`` (required), ``language``,
-    ``speaker``, ``ref_speaker`` (default: the first bundled reference
-    speaker；Higgs 可选固定 6 音色或 ``<tts_voices>/higgs`` 下的克隆音色),
+    ``ref_speaker`` (default: the first bundled reference speaker；Higgs 可选
+    ``<tts_voices>/higgs`` 注册表里的音色包 / 克隆音色，空则用动态默认音色),
     ``volume`` (0.0–1.0, default 0.1), ``play_to`` (``"device"`` /
     ``"browser"`` / ``"both"``, default ``"device"``), ``no_play``,
     ``non_streaming_mode``, ``output`` (auto-filled when empty),
@@ -1240,19 +1253,22 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
         )
 
     speaker = str(payload.get("speaker", "") or "").strip()
+    if speaker:
+        raise HTTPException(
+            status_code=400,
+            detail=f"内置音色已移除（speaker={speaker!r}）；请改用 ref_speaker",
+        )
     ref_speaker = str(payload.get("ref_speaker", "") or "").strip()
     is_higgs = bool(meta is not None and meta.get("kind") == "higgs_tts")
     if is_higgs:
-        # Higgs：固定 6 音色 + 用户克隆音色（<tts_voices>/higgs/）。
         _avail_higgs = _higgs_available_voice_ids()
-        if speaker:
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Higgs 不支持内置 speaker {speaker!r}（那是 Qwen3-TTS 的"
-                        f"参数）；可选音色: {', '.join(_avail_higgs)}"),
-            )
         if not ref_speaker:
-            ref_speaker = HIGGS_DEFAULT_VOICE
+            ref_speaker = higgs_default_voice()
+            if not ref_speaker:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Higgs 音色注册表为空（请先安装音色包）",
+                )
         if ref_speaker not in _avail_higgs:
             raise HTTPException(
                 status_code=400,
@@ -1265,26 +1281,20 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
                 detail=f"Higgs 参考音频文件缺失: {ref_speaker}.wav",
             )
     else:
-        # 两个都不给才回落默认参考音色 —— 无条件补会把 speaker 的路堵死
-        # (SDK 里 ref_speaker 优先级高于 speaker)。
-        if not speaker and not ref_speaker:
+        if not ref_speaker:
             ref_speaker = default_ref_speaker()
 
-        # 音色必须是本模型真有的:Base 权重里内置音色那几行是未训练的噪声,
-        # 塞给 talker 等于没给音色条件 → 每次生成自由发挥。按清单拒掉。
         avail = {v["id"] for v in _voice_catalog().get("voices", [])}
-        for name, kind in ((speaker, "内置音色"), (ref_speaker, "参考音色")):
-            if name and name not in avail:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"本模型没有{kind} {name!r};"
-                           f"当前可用: {', '.join(sorted(avail)) or '无'}",
-                )
+        if ref_speaker and ref_speaker not in avail:
+            raise HTTPException(
+                status_code=400,
+                detail=f"本模型没有参考音色 {ref_speaker!r};"
+                       f"当前可用: {', '.join(sorted(avail)) or '无'}",
+            )
 
     req = TTSRequest(
         text=text,
         language=str(payload.get("language", "auto") or "auto"),
-        speaker=speaker,
         ref_speaker=ref_speaker,
         instruct=str(payload.get("instruct", "") or ""),
         volume=volume,
@@ -1337,12 +1347,9 @@ async def tts_stop() -> dict:
 async def tts_queue_submit(payload: Optional[dict] = Body(None)) -> dict:
     """把一句译文排队（同传引擎的唯一入口）。
 
-    Body: ``{text, language, speaker, ref_speaker, volume, tempo,
+    Body: ``{text, language, ref_speaker, volume, tempo,
     src_end_ts, src_start_sec, stream_id, play_to, cache_key}`` ⇒
     ``{seq, queued, est_audio_sec, depth}``。
-
-    ⚠️ **``speaker``（内置音色）和 ``ref_speaker``（参考音色）是两个不同的
-    SDK 参数** —— 本板只有参考音色 ⇒ 必须走 ``ref_speaker``。
 
     ⚠️ **``cache_key``**（2026-11-26）—— 非空 ⇒ 这句进**预合成缓存**
     （按「媒体时间轴上的位置」索引）⇒ 文件 / 视频源可以「后台一直处理」，
@@ -1352,6 +1359,12 @@ async def tts_queue_submit(payload: Optional[dict] = Body(None)) -> dict:
     text = str(payload.get("text") or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text 不能为空")
+    _legacy_speaker = str(payload.get("speaker") or "").strip()
+    if _legacy_speaker:
+        raise HTTPException(
+            status_code=400,
+            detail=f"内置音色已移除（speaker={_legacy_speaker!r}）；请改用 ref_speaker",
+        )
     from wdnapps_audio_chat.cards.tts import queue as q
 
     # ⚠️ **不传 tempo ⇒ 继承队列当前的变速**（``/queue/tempo`` 设的那个值）
@@ -1374,7 +1387,6 @@ async def tts_queue_submit(payload: Optional[dict] = Body(None)) -> dict:
         return q.submit_queued(
             text=text,
             language=str(payload.get("language") or "auto"),
-            speaker=str(payload.get("speaker") or ""),
             ref_speaker=str(payload.get("ref_speaker") or ""),
             volume=_vol,
             tempo=(float(_tempo) if _tempo is not None else None),

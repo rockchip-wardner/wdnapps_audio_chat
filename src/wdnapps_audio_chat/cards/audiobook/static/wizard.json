@@ -1,0 +1,58 @@
+{
+  "enabled": true,
+  "wizard_title": "有声书生成 · 快速开始",
+  "swcap_to_model": {
+    "swcap_text_to_speech": {
+      "npu_index": 1,
+      "model_id": "higgs-tts"
+    },
+    "swcap_text_chat": {
+      "npu_index": 0,
+      "model_id": "qwen3.5-vl-4b"
+    }
+  },
+  "steps": [
+    {
+      "id": "env",
+      "title": "运行环境检查",
+      "kind": "env_check"
+    },
+    {
+      "id": "form",
+      "title": "选择场景与正文",
+      "kind": "form",
+      "fields": [
+        {
+          "id": "ab-scenario",
+          "ui_key": "scenario",
+          "label": "场景",
+          "summary_label": "场景",
+          "type": "select",
+          "options": [
+            {
+              "value": "audiobook",
+              "label": "有声小说",
+              "selected": true
+            },
+            {
+              "value": "podcast",
+              "label": "播客对谈"
+            }
+          ]
+        },
+        {
+          "id": "ab-text",
+          "ui_key": "text",
+          "summary_label": "正文",
+          "type": "textarea",
+          "label": "例：夜色沉沉，小镇的灯火一盏盏熄灭。她坐在窗前，望着远处起伏的山影，心里忽然涌上一阵久违的安宁。"
+        }
+      ]
+    },
+    {
+      "id": "finish",
+      "title": "完成配置",
+      "kind": "finish"
+    }
+  ]
+}

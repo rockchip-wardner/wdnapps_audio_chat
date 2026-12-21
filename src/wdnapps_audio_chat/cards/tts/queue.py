@@ -438,17 +438,7 @@ class TTSJob:
     seq: int
     text: str
     language: str = "auto"
-    speaker: str = ""
-    #: **参考音色**（voice-clone）的名字 —— 与 ``speaker`` 是**两个不同的
-    #: SDK 参数**，不能混用！
-    #:
-    #: ⚠️ **混用 ⇒ 音色完全不生效**（实测）：SDK 侧
-    #: ``ref_speaker`` 命中 ``speaker_embeddings`` 时**优先**用它；
-    #: 而把参考音色名塞进 ``speaker``（内置音色 SPK_ID）⇒ SDK 打印
-    #: ``[speaker] 'baby_girl' not in SPK_ID, skipping`` ⇒ **没有音色条件**
-    #: ⇒ 模型每次自由发挥 ⇒ **每句话音色都不一样**。
-    #:
-    #: ⇒ 本板（Base 权重）只有**参考音色**可用 ⇒ 必须走 ``ref_speaker``。
+    #: 参考音色（voice-clone / Higgs 注册表音色）。
     ref_speaker: str = ""
     volume: float = 0.5
     tempo: float = 1.0
@@ -1048,7 +1038,7 @@ class TTSQueue:
     # ------------------------------------------------------------------ #
     # 提交
     # ------------------------------------------------------------------ #
-    def submit_queued(self, text: str, language: str = "auto", speaker: str = "",
+    def submit_queued(self, text: str, language: str = "auto",
                       ref_speaker: str = "", volume: float = 0.5,
                       tempo: Optional[float] = None,
                       src_end_ts: float = 0.0, src_start_ts: float = 0.0,
@@ -1079,7 +1069,6 @@ class TTSQueue:
             seq=self._next_seq(),
             text=text,
             language=language,
-            speaker=speaker,
             ref_speaker=ref_speaker,
             volume=float(volume),
             tempo=job_tempo,
@@ -2390,7 +2379,7 @@ def get_queue() -> TTSQueue:
 # 宿主桥（``app.core.audio.tts_bridge``）调用的薄封装
 # --------------------------------------------------------------------------- #
 
-def submit_queued(text: str, language: str = "auto", speaker: str = "",
+def submit_queued(text: str, language: str = "auto",
                   ref_speaker: str = "", volume: float = 0.5,
                   tempo: Optional[float] = None,
                   src_end_ts: float = 0.0, src_start_ts: float = 0.0,
@@ -2408,7 +2397,7 @@ def submit_queued(text: str, language: str = "auto", speaker: str = "",
     ⇒ 走**独立的队列** ⇒ 不占播放深度、不合并、不进播放 FIFO。
     """
     return get_queue().submit_queued(
-        text=text, language=language, speaker=speaker, ref_speaker=ref_speaker,
+        text=text, language=language, ref_speaker=ref_speaker,
         volume=volume,
         tempo=tempo, src_end_ts=src_end_ts, src_start_ts=src_start_ts,
         src_start_sec=src_start_sec, stream_id=stream_id,

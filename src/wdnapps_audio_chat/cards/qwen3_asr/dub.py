@@ -447,7 +447,6 @@ class DubJob:
     source_path: str
     source_name: str
     target_lang: str
-    speaker: str = ""
     ref_speaker: str = ""
     state: str = "pending"          # pending/running/done/error/stopped
     phase: str = ""                 # 人话状态（「识别中」…）
@@ -491,7 +490,6 @@ class DubJob:
             "source_path": self.source_path,
             "source_name": self.source_name,
             "target_lang": self.target_lang,
-            "speaker": self.speaker,
             "ref_speaker": self.ref_speaker,
             "state": self.state,
             "phase": self.phase,
@@ -1362,7 +1360,6 @@ class _DubTtsStage:
                 pcm, sr = synthesize_pcm(
                     text=text,
                     language=self._tts_lang or "auto",
-                    speaker=self._job.speaker,
                     ref_speaker=self._job.ref_speaker,
                     volume=0.6,
                     stats=_st,
@@ -1446,7 +1443,7 @@ class DubEngine:
     # 对外接口
     # ------------------------------------------------------------------ #
     def start(self, *, kind: str, source_path: str, target_lang: str,
-              speaker: str = "", ref_speaker: str = "") -> Dict[str, Any]:
+              ref_speaker: str = "") -> Dict[str, Any]:
         """起一次配音导出。
 
         ⚠️⚠️ **严格互斥**（2026-11-27 用户要求）—— 页面上**有识别在跑**时，
@@ -1509,7 +1506,6 @@ class DubEngine:
                 source_path=str(src),
                 source_name=src.name,
                 target_lang=(target_lang or "").strip(),
-                speaker=(speaker or "").strip(),
                 ref_speaker=(ref_speaker or "").strip(),
                 state="running",
                 phase="准备中",
@@ -2196,7 +2192,7 @@ class DubEngine:
                 kind=kind,
                 source_name=job.source_name or Path(job.source_path).name,
                 target_lang=job.target_lang or "",
-                voice=job.ref_speaker or job.speaker or "",
+                voice=job.ref_speaker or "",
                 duration_sec=duration_sec,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2257,7 +2253,7 @@ class DubEngine:
         ⇒ 重复导出是**覆盖**，不会无限堆积。
         """
         src = Path(job.source_path)
-        voice = job.ref_speaker or job.speaker or "default"
+        voice = job.ref_speaker or "default"
         name = "{}_{}_{}{}".format(
             sanitize_name(src.stem, "media"),
             sanitize_name(job.target_lang or "und", "und"),
@@ -2830,7 +2826,6 @@ class DubEngine:
             pcm, sr = synthesize_pcm(
                 text=text,
                 language=tts_lang or "auto",
-                speaker=job.speaker,
                 ref_speaker=job.ref_speaker,
                 volume=0.6,
                 stats=_st,

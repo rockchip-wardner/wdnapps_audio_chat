@@ -969,7 +969,6 @@ class TtsSession:
         return {
             "text":        req.text,
             "language":    req.language,
-            "speaker":     req.speaker,
             "ref_speaker": req.ref_speaker,
             "volume":      req.volume,
             "no_play":     req.no_play,
@@ -1286,7 +1285,9 @@ class TtsSession:
         from app.core.uploads import get_tts_output_root
         return get_tts_output_root() / f"tts-{int(time.time())}.wav"
 
-    def run_queued(self, job, sink=None) -> dict:
+    def run_queued(self, job, sink=None, *,
+                   wait_sec: float = 180.0,
+                   owner: Optional[str] = None) -> dict:
         """**同传队列用**：同步跑完一句（队列线程串行调用）。
 
         与 ``start()`` 的区别：
@@ -1321,10 +1322,6 @@ class TtsSession:
         req = TTSRequest(
             text=text,
             language=str(getattr(job, "language", "auto") or "auto"),
-            speaker=str(getattr(job, "speaker", "") or ""),
-            # ⚠️ **参考音色走 ``ref_speaker``**（与内置音色 ``speaker`` 是
-            # 两个不同的 SDK 参数）—— 混用 ⇒ SDK 打印「not in SPK_ID,
-            # skipping」⇒ **没有音色条件** ⇒ 每句话音色都不一样。
             ref_speaker=str(getattr(job, "ref_speaker", "") or ""),
             volume=float(getattr(job, "volume", 0.1) or 0.1),
             # ⚠️ **PLAY_QUEUE**（不是 PLAY_BOTH）⇒ 会话只产出 PCM，播放
@@ -1336,6 +1333,9 @@ class TtsSession:
             # 「合成首窗」≈ 3.0 s（同传链路上最大的一段固定延迟）。
             # decoder 是因果的 ⇒ 攒 25 帧即可开声 ⇒ 首声提前 ~1.5 s。
             first_window_frames=int(getattr(job, "first_window_frames", 0) or 0),
+            # Higgs 需要 model_id；空串 = 按能力找第一个 TTS
+            model_id=str(getattr(job, "model_id", "") or ""),
+            instruct=str(getattr(job, "instruct", "") or ""),
         )
         # ⚠️ sink 必须在 ``start()`` **之前**挂上 —— ``start()`` 会立刻
         # 起 worker 线程，PCM 分片随时可能到。
@@ -1344,8 +1344,8 @@ class TtsSession:
             # ⚠️ **owner=queue**（2026-12-01）—— 同传队列与**配音导出**
             #    都走这条路 ⇒ 这一轮**不属于**语音生成卡 ⇒ 卡片页的
             #    「停止」**不许**停它（否则配音导出整单失败）。
-            self.start(req, owner=self.OWNER_QUEUE)
-            deadline = time.time() + 180.0
+            self.start(req, owner=owner or self.OWNER_QUEUE)
+            deadline = time.time() + float(wait_sec)
             while time.time() < deadline:
                 with self._lock:
                     state = self._state
@@ -1502,7 +1502,6 @@ class TtsSession:
                     attachment=[Attachment(req.text, kind="text")],
                     generating=TTSResult,
                     language=req.language,
-                    speaker=req.speaker,
                     ref_speaker=req.ref_speaker,
                     instruct=req.instruct,
                     volume=req.volume,
@@ -1510,10 +1509,12 @@ class TtsSession:
                     non_streaming_mode=req.non_streaming_mode,
                 )
                 # Higgs：页面选的音色 id（ref_speaker）映射成参考音频 ref_wav
-                #（自带 6 个参考音色；或用户克隆音色 <tts_voices>/higgs/<name>.wav）。
+                #（注册表 <tts_voices>/higgs/<name>.wav）
                 if tts_model_kind(req.model_id) == "higgs_tts":
                     _hv = (str(getattr(req, "ref_speaker", "") or "").strip()
-                           or HIGGS_DEFAULT_VOICE)
+                           or higgs_default_voice())
+                    if not _hv:
+                        raise RuntimeError("Higgs 音色注册表为空（请先安装音色包）")
                     _hp = higgs_voice_ref_path(_hv)
                     if _hp is None:
                         raise RuntimeError(f"Higgs 参考音色不可用: {_hv!r}")
@@ -1736,7 +1737,7 @@ class TtsSession:
                         "ts":         time.time(),
                         "text":       req.text,
                         "language":   req.language,
-                        "speaker":    req.ref_speaker or req.speaker,
+                        "speaker":    req.ref_speaker,
                         "output":     str(output_path) if output_path else "",
                         "output_url": (self._output_url_for(output_path)
                                        if output_path else ""),
@@ -1825,19 +1826,45 @@ def _preview_url(name: str) -> str:
     return "/api/tts/voice-preview/" + name
 
 
-#: Higgs 可选的固定参考音色 —— 与 Qwen3-TTS 的 6 个内嵌参考音色同名同序
-#: （第一条 news_female = 默认「知性女声」）。这些 static/previews/<id>.wav
-#: 既是试听样例，也直接作为 Higgs 克隆的 ref_wav 参考音频（24 kHz /
-#: 16-bit / 4.8~6.5 s，_load_ref_wav 会取前 4 s）。
-HIGGS_VOICE_IDS = (
-    "news_female", "baby_girl", "lovely_girl",
-    "cool_lady", "male_announcer", "uncle_bass",
-)
-HIGGS_DEFAULT_VOICE = HIGGS_VOICE_IDS[0]
-
-
-#: 用户 Higgs 克隆音色的子目录（相对 ``get_tts_user_voices_root()``）。
+#: 相对 ``get_tts_user_voices_root()``
 HIGGS_CLONE_SUBDIR = "higgs"
+HIGGS_PREVIEW_SUBDIR = "higgs_previews"
+
+HIGGS_USER_GROUP = "我的克隆音色"
+HIGGS_DEFAULT_VOICE_PREFS = ("ab_mature_m", "ab_sweet_f")
+
+
+def _higgs_preview_dir():
+    """解析失败返回 None。"""
+    try:
+        from app.core.uploads import get_tts_user_voices_root
+        return get_tts_user_voices_root() / HIGGS_PREVIEW_SUBDIR
+    except Exception:                          # noqa: BLE001
+        return None
+
+
+def higgs_preview_path(voice_id: str):
+    """缺失返回 None。"""
+    vid = str(voice_id or "").strip()
+    if not _valid_higgs_clone_name(vid):
+        return None
+    root = _higgs_preview_dir()
+    if root is None:
+        return None
+    try:
+        p = root / (vid + ".wav")
+        return p if p.is_file() else None
+    except OSError:
+        return None
+
+
+def higgs_default_voice() -> str:
+    """注册表为空返回空串。"""
+    ids = {v["id"] for v in (higgs_voice_catalog().get("voices") or [])}
+    for name in HIGGS_DEFAULT_VOICE_PREFS:
+        if name in ids:
+            return name
+    return sorted(ids)[0] if ids else ""
 
 
 def _higgs_clone_dir():
@@ -1859,23 +1886,14 @@ def _valid_higgs_clone_name(name: str) -> bool:
 
 
 def higgs_voice_ref_path(voice_id: str):
-    """Higgs 音色 id → 参考 wav 路径；未知音色或文件缺失返回 None。
-
-    * 固定 6 音色 → ``static/previews/<id>.wav``；
-    * 用户克隆音色 → ``<tts_voices>/higgs/<name>.wav``（与 .json 元数据同名）。
-    """
+    """Higgs 音色 id → 参考 wav 路径；未知音色或文件缺失返回 None。"""
     vid = str(voice_id or "").strip()
-    if not vid:
+    if not vid or not _valid_higgs_clone_name(vid):
         return None
-    if vid in HIGGS_VOICE_IDS:
-        p = VOICE_PREVIEW_DIR / (vid + ".wav")
-    else:
-        if not _valid_higgs_clone_name(vid):
-            return None
-        root = _higgs_clone_dir()
-        if root is None:
-            return None
-        p = root / (vid + ".wav")
+    root = _higgs_clone_dir()
+    if root is None:
+        return None
+    p = root / (vid + ".wav")
     try:
         return p if p.is_file() else None
     except OSError:
@@ -1883,13 +1901,13 @@ def higgs_voice_ref_path(voice_id: str):
 
 
 def higgs_voice_meta(voice_id_or_name: str) -> dict:
-    """Higgs 音色元数据：固定 6 音色返回 ``{}``；克隆音色读同名 ``.json``。
+    """Higgs 音色元数据：读注册表同名 ``.json``。
 
     返回字段：``ref_seconds`` / ``source`` / ``created`` / ``ref_text``（存在才带）。
     文件缺失或坏 json 一律返回 ``{}``（合成时走默认值）。
     """
     vid = str(voice_id_or_name or "").strip()
-    if not vid or vid in HIGGS_VOICE_IDS:
+    if not vid:
         return {}
     if not _valid_higgs_clone_name(vid):
         return {}
@@ -1916,46 +1934,20 @@ def higgs_voice_meta(voice_id_or_name: str) -> dict:
 def voice_catalog(model_dir=None) -> dict:
     """可用音色 + 语种清单(前端下拉的数据源)。
 
-    全部取自 SDK 的表,不硬编码:参考音色 = 内嵌的 voice-clone 向量;
-    内置音色 = ``available_config_speakers()`` 实测该模型真带的。
-    ``dialect`` 非空表示该音色自带方言(SDK 会把语种锁成它)。
-
-    另外合并**用户音色**(上传参考音频现场提取的 x-vector)——
-    目录 ``<resource_dir>/tts_voices`` 下每个 ``<name>.npy`` 算一个,
-    ``kind="user"``,前端按 ``kind`` 分组渲染。
-
-    自带音色额外带 ``preview``（试听样例的 URL，没有样例文件时为空串）——
-    用户选音色前先听一段,不然只能凭名字猜。
+    参考音色 = SDK 内嵌的 6 个 voice-clone 向量（第一条即默认音色）；
+    用户音色 = ``<tts_voices>/*.npy``；参考音色带 ``preview`` URL。
     """
     from wdnai.backends.tts import (
         CODEC_LANGUAGE_ID,
-        SPK_IS_DIALECT,
         _get_bundled_speaker_embeddings,
-        available_config_speakers,
     )
 
-    # 「false」是 SDK 的哨兵值。方言不是独立语种 —— 它由对应音色携带,
-    # 不单独列进语种下拉。
-    dialects = {v for v in SPK_IS_DIALECT.values() if v and v != "false"}
-
-    def _dialect_of(name: str) -> str:
-        d = SPK_IS_DIALECT.get(name, "")
-        return d if d in dialects else ""
-
-    # 顺序跟着 SDK 走:内嵌字典的第一条就是默认音色(前端下拉默认选中
-    # 它)。所以「默认音色」= SDK 内嵌表的**第一条**,不另外写死名字。
     voices = [
         {"id": name, "kind": "ref", "dialect": "", "preview": _preview_url(name)}
         for name in _get_bundled_speaker_embeddings()
     ]
-    voices += [
-        {"id": name, "kind": "builtin", "dialect": _dialect_of(name)}
-        for name in available_config_speakers(model_dir)
-    ]
     voices += _user_voice_entries()
-    languages = [{"id": "auto"}] + [
-        {"id": k} for k in CODEC_LANGUAGE_ID if k not in dialects
-    ]
+    languages = [{"id": "auto"}] + [{"id": k} for k in CODEC_LANGUAGE_ID]
     return {"voices": voices, "languages": languages}
 
 
@@ -1978,13 +1970,10 @@ def _user_voice_entries() -> list:
 
 
 def higgs_voice_catalog() -> dict:
-    """Higgs 音色清单（**读盘**，不依赖 worker）。
+    """Higgs 音色清单（读盘，不依赖 worker）。
 
-    * 固定 6 音色不在这里列（前端从 ``/voices`` 里按 ``HIGGS_VOICE_IDS`` 取）；
-      这里只列**用户克隆音色**（``<resource_dir>/tts_voices/higgs``，每个
-      ``<name>.json`` + 同名 ``<name>.wav`` 参考音频）：``status == "ready"``
-      且 wav 存在的才算。
-    * 坏的 json / 缺 wav 的条目跳过（不能让一个坏文件把整个清单搞崩）。
+    注册表 ``<tts_voices>/higgs`` 里每个 ``<name>.json`` + 同名 ``<name>.wav``；
+    ``status == "ready"`` 且 wav 存在的才算，坏的条目跳过。
     """
     import json as _json
     root = _higgs_clone_dir()
@@ -2012,11 +2001,20 @@ def higgs_voice_catalog() -> dict:
                 continue
         except OSError:
             continue
+        _tags = meta.get("tags")
         voices.append({
             "id": vid,
             "kind": "clone",
             "status": "ready",
-            "label": vid,
+            "label": str(meta.get("label") or vid),
+            "group": str(meta.get("group") or HIGGS_USER_GROUP),
+            "gender": str(meta.get("gender") or ""),
+            "age": str(meta.get("age") or ""),
+            "accent": str(meta.get("accent") or ""),
+            "tags": list(_tags) if isinstance(_tags, list) else [],
+            "origin": str(meta.get("origin") or "user"),
+            "preview": (("/api/tts/higgs/voice-preview/" + vid)
+                        if higgs_preview_path(vid) else ""),
             "ref_seconds": meta.get("ref_seconds"),
             "source": str(meta.get("source") or ""),
             "created": meta.get("created"),
@@ -2094,5 +2092,6 @@ def get_session_pool() -> List[TtsSession]:
         # ⚠️ 记下它是谁 ⇒ 快照/日志里能看出「这份跑在哪」。
         sess._bound_label = "npu=%s replica=%s pid=%s" % (
             h.npu_index, h.replica, h.pid)
+        sess._bound_model_id = str(getattr(h, "model_id", "") or "")
         out.append(sess)
     return out

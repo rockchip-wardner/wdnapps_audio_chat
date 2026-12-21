@@ -1,0 +1,57 @@
+{
+  "id": "audiobook",
+  "title": "有声书生成",
+  "category": "audio",
+  "description": "把小说转成有声小说、把采访稿转成播客音频（Higgs TTS，带情感情绪）。",
+  "version": "0.1.0",
+  "preview_video": "",
+  "preview_image": "",
+  "software_capabilities": [
+    "swcap_text_to_speech",
+    "swcap_text_chat"
+  ],
+  "hardware_capabilities": [],
+  "backend": {
+    "module": "wdnapps_audio_chat.cards.audiobook",
+    "register_api": "register_api",
+    "register_shutdown": "register_shutdown"
+  },
+  "frontend": {
+    "template": "/static/apps/audiobook/template.html",
+    "js": [
+      "/static/apps/audiobook/app.js"
+    ],
+    "css": [
+      "/static/apps/audiobook/app.css"
+    ]
+  },
+  "demo_guard": {
+    "active_state_keys": [
+      "job.status",
+      "job.busy"
+    ],
+    "stop_endpoints": [
+      {
+        "method": "POST",
+        "path": "/api/audiobook/jobs/{job_id}/stop"
+      }
+    ],
+    "stop_sync_endpoints": [
+      {
+        "method": "POST",
+        "path": "/api/audiobook/jobs/{job_id}/stop"
+      }
+    ]
+  },
+  "prompts": {
+    "schema_class": "",
+    "editable_fields": [],
+    "prompt_template": ""
+  },
+  "requires_core": [
+    "compute.registry"
+  ],
+  "uploads_dir": "uploads/audiobook",
+  "display_order": 75,
+  "wizard_config": "wizard.json"
+}

@@ -1099,9 +1099,7 @@ class InterpEngine:
         self._mode = "steady"            # fast | steady
         self._gate_mode = "now"          # now | follow
         self._target_lang = "zh-CN"      # provider 的语言 key
-        self._speaker = ""
-        #: **参考音色**（voice-clone）—— 与 ``_speaker``（内置音色）是两个
-        #: 不同的 SDK 参数。本板只有参考音色 ⇒ 面板选的是参考音色时走这里。
+        #: 参考音色（voice-clone）。
         self._ref_speaker = ""
         #: **默认音量 0.01（1%）**（振幅倍率，不是硬件音量）。
         #:
@@ -1224,7 +1222,7 @@ class InterpEngine:
     # 配置
     # ------------------------------------------------------------------ #
     def start(self, *, mode: str = "steady", gate: str = "now",
-              target_lang: str = "zh-CN", speaker: Optional[str] = None,
+              target_lang: str = "zh-CN",
               ref_speaker: Optional[str] = None,
               volume: Optional[float] = None, source: str = "live",
               client_id: str = "") -> dict:
@@ -1254,8 +1252,6 @@ class InterpEngine:
             # **每句话音色都不一样**（实测踩过：先用 settings 选了
             # news_female，再 start ⇒ 音色被清掉 ⇒ worker 日志里
             # 没有 ``[speaker] using voice-clone`` 那行）。
-            if speaker is not None:
-                self._speaker = speaker
             if ref_speaker is not None:
                 self._ref_speaker = ref_speaker
             if volume is not None:
@@ -1642,7 +1638,6 @@ class InterpEngine:
     def settings(self, *, mode: Optional[str] = None,
                  gate: Optional[str] = None,
                  target_lang: Optional[str] = None,
-                 speaker: Optional[str] = None,
                  ref_speaker: Optional[str] = None,
                  volume: Optional[float] = None) -> dict:
         """改设置（**不重启引擎**）。"""
@@ -1655,8 +1650,6 @@ class InterpEngine:
                 self._apply_clock()
             if target_lang is not None:
                 self._target_lang = target_lang
-            if speaker is not None:
-                self._speaker = speaker
             if ref_speaker is not None:
                 self._ref_speaker = ref_speaker
             if volume is not None:
@@ -2505,9 +2498,6 @@ class InterpEngine:
             res = submit_queued(
                 text=text,
                 language=tts_lang,
-                speaker=self._speaker,
-                # ⚠️ 参考音色与内置音色是**两个不同的 SDK 参数** ⇒ 分开传。
-                # （混用 ⇒ SDK 跳过音色条件 ⇒ 每句话音色都不一样。）
                 ref_speaker=self._ref_speaker,
                 volume=self._volume,
                 tempo=self._counters.tempo,
@@ -3511,7 +3501,6 @@ class InterpEngine:
                 "stream_id": self._stream_id,
                 "target_lang": self._target_lang,
                 "tts_lang": tts_lang or "",
-                "speaker": self._speaker,
                 "ref_speaker": self._ref_speaker,
                 "volume": self._volume,
                 "segments": c.segments,
