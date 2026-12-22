@@ -4,7 +4,7 @@
   "category": "audio",
   "description": "把小说转成有声小说、把采访稿转成播客音频（Higgs TTS，带情感情绪）。",
   "version": "0.1.0",
-  "preview_video": "",
+  "preview_video": "/static/apps/audiobook/preview.mp4",
   "preview_image": "",
   "software_capabilities": [
     "swcap_text_to_speech",
