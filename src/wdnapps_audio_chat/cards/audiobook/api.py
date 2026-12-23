@@ -18,15 +18,18 @@ class CreatePayload(BaseModel):
     text: str = ""
     upload_id: str = ""
     owner: str = ""
-    narrator_voice: str = svc.DEFAULT_VOICE
-    multi_voice: bool = False
+    # 留空 = 交给后端按注册表回落
+    narrator_voice: str = ""
+    # True = 用户没动过旁白下拉，交给后端按旁白规则自动选
+    narrator_auto: bool = False
+    multi_voice: bool = True
     emotion_mode: str = "auto"
     unified_emotion: str = "contemplation"
-    expressiveness: str = "natural"
+    expressiveness: str = "auto"
     granularity: str = "run"
-    run_max_chars: int = 450
-    host_a_voice: str = svc.HOST_A_DEFAULT
-    host_b_voice: str = svc.HOST_B_DEFAULT
+    run_max_chars: int = svc.RUN_MAX_CHARS_DEFAULT
+    host_a_voice: str = ""
+    host_b_voice: str = ""
     target_minutes: int = 0
 
 
@@ -43,6 +46,28 @@ class StopPayload(BaseModel):
 
 class SynthPayload(BaseModel):
     model_config = {"extra": "ignore"}
+    owner: str = ""
+
+
+class SentenceEmotionPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    chapter: int
+    index: int
+    emotion: str
+    owner: str = ""
+
+
+class SentenceExpressivePayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    chapter: int
+    index: int
+    expressive: str = ""
+    owner: str = ""
+
+
+class ScriptImportPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    export: dict = Field(default_factory=dict)
     owner: str = ""
 
 
@@ -95,8 +120,8 @@ async def get_emotions() -> dict:
 
 @router.get("/estimate")
 async def get_estimate(chars: int = 0, scenario: str = "audiobook",
-                       granularity: str = "run", run_max_chars: int = 450,
-                       multi_voice: bool = False) -> dict:
+                       granularity: str = "run", run_max_chars: int = svc.RUN_MAX_CHARS_DEFAULT,
+                       multi_voice: bool = True) -> dict:
     return svc.estimate(chars, scenario=scenario, granularity=granularity,
                         run_max_chars=run_max_chars, multi_voice=multi_voice)
 
@@ -153,6 +178,48 @@ async def post_script(job_id: str) -> dict:
 async def get_script(job_id: str) -> dict:
     try:
         return {"script": svc.get_script(job_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/script/export")
+async def get_script_export(job_id: str) -> dict:
+    try:
+        return svc.export_script(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/script/import")
+async def post_script_import(job_id: str, payload: ScriptImportPayload) -> dict:
+    try:
+        return svc.import_script(job_id, {"export": payload.export})
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/sentences/emotion")
+async def post_sentence_emotion(job_id: str, payload: SentenceEmotionPayload) -> dict:
+    try:
+        return svc.update_sentence_emotion(job_id, payload.chapter, payload.index,
+                                           payload.emotion)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/sentences/expressive")
+async def post_sentence_expressive(job_id: str, payload: SentenceExpressivePayload) -> dict:
+    try:
+        return svc.update_sentence_expressive(job_id, payload.chapter, payload.index,
+                                              payload.expressive)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/timeline")
+async def get_timeline(job_id: str) -> dict:
+    try:
+        return {"timeline": svc.get_timeline(job_id)}
     except Exception as exc:  # noqa: BLE001
         raise _http_err(exc) from exc
 

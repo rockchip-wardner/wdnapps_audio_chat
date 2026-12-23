@@ -1831,7 +1831,6 @@ HIGGS_CLONE_SUBDIR = "higgs"
 HIGGS_PREVIEW_SUBDIR = "higgs_previews"
 
 HIGGS_USER_GROUP = "我的克隆音色"
-HIGGS_DEFAULT_VOICE_PREFS = ("ab_mature_m", "ab_sweet_f")
 
 
 def _higgs_preview_dir():
@@ -1859,11 +1858,8 @@ def higgs_preview_path(voice_id: str):
 
 
 def higgs_default_voice() -> str:
-    """注册表为空返回空串。"""
+    """注册表里排序后的第一个；注册表为空返回空串。"""
     ids = {v["id"] for v in (higgs_voice_catalog().get("voices") or [])}
-    for name in HIGGS_DEFAULT_VOICE_PREFS:
-        if name in ids:
-            return name
     return sorted(ids)[0] if ids else ""
 
 

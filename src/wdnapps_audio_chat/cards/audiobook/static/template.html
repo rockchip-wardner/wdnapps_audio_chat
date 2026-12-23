@@ -100,7 +100,7 @@
                     <div class="ab-field ab-field-wide" data-scope="audiobook">
                       <span class="ab-field-label">多角色配音<span class="ab-field-note">（需对话模型，对白自动区分角色）</span></span>
                       <label class="ab-switch">
-                        <input type="checkbox" id="ab-multi-voice" />
+                        <input type="checkbox" id="ab-multi-voice" checked />
                         <span class="ab-switch-track"><span class="ab-switch-thumb"></span></span>
                         <span class="ab-switch-text">开启多角色</span>
                       </label>
@@ -159,8 +159,9 @@
                     <label class="ab-field">
                       <span class="ab-field-label">表现力</span>
                       <select id="ab-expressiveness" class="ab-select">
+                        <option value="auto" selected>自动（按情绪）</option>
                         <option value="restrained">克制</option>
-                        <option value="natural" selected>自然</option>
+                        <option value="natural">自然</option>
                         <option value="exaggerated">夸张</option>
                       </select>
                     </label>
@@ -168,12 +169,12 @@
                       <span class="ab-field-label">合成粒度</span>
                       <select id="ab-granularity" class="ab-select">
                         <option value="run" selected>按段落合并（快）</option>
-                        <option value="sentence">逐句（情绪最准，慢）</option>
+                        <option value="sentence">逐句（情绪、同步最准，慢）</option>
                       </select>
                     </label>
                     <label class="ab-field">
                       <span class="ab-field-label">单请求合并字数</span>
-                      <input type="number" id="ab-run-max-chars" class="ab-input" min="80" max="900" value="450" />
+                      <input type="number" id="ab-run-max-chars" class="ab-input" min="80" max="900" value="300" />
                     </label>
                   </div>
                 </details>
@@ -243,7 +244,12 @@
                   </span>
                   <h3>角色与情绪</h3>
                 </div>
-                <button type="button" class="ab-btn ab-btn-mini" id="ab-save-voices-btn">保存映射（会清空已合成进度）</button>
+                <div class="ab-card-actions">
+                  <button type="button" class="ab-btn ab-btn-mini" id="ab-export-script-btn" title="把分句、角色映射、每句情绪与强弱保存为 JSON 文件">导出分析结果</button>
+                  <button type="button" class="ab-btn ab-btn-mini" id="ab-import-script-btn" title="从 JSON 文件导入分句、角色映射、每句情绪与强弱（会清空已合成进度）">导入分析结果</button>
+                  <input type="file" id="ab-import-script-file" class="ab-sr" accept=".json,application/json" aria-label="选择分析结果 JSON 文件" />
+                  <button type="button" class="ab-btn ab-btn-mini" id="ab-save-voices-btn">保存映射（会清空已合成进度）</button>
+                </div>
               </div>
               <div class="ab-card-body">
                 <div class="ab-banner ab-banner-warn hidden" id="ab-marker-notice"></div>
@@ -253,6 +259,13 @@
                   <table class="ab-table" id="ab-voices-table"></table>
                 </div>
                 <div class="ab-emotion-dist" id="ab-emotion-dist"></div>
+                <div class="ab-sentences" id="ab-sentences-panel">
+                  <div class="ab-sentences-head">
+                    <span class="ab-sentences-title">分句与情绪 · 同步原稿</span>
+                    <span class="ab-sentences-hint" id="ab-sentences-hint">改情绪/强弱立即保存；成品播放时自动高亮当前句，点击某句可跳转；重新合成只重做受影响的片段；点「保存映射」会按角色默认情绪覆盖手动修正</span>
+                  </div>
+                  <div class="ab-sentences-body" id="ab-sentences-body"></div>
+                </div>
               </div>
             </section>
 
