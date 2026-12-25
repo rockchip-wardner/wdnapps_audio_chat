@@ -1,0 +1,283 @@
+{
+  "kind": "dubbing-script",
+  "version": 1,
+  "clip_id": "bawangbieji",
+  "title": "《霸王别姬》不疯魔不成活",
+  "source": {
+    "work": "霸王别姬",
+    "year": 1993,
+    "origin": "B 站公开视频下载（内部演示）",
+    "platform": "bilibili",
+    "url": "https://www.bilibili.com/video/BV16t411o7QB",
+    "uploader": "夏阳会良",
+    "timecode": "00:26–02:14（原片时间）",
+    "recorded_at": "2026-12-24",
+    "license": "内部演示 · 版权素材，禁止外传",
+    "voice_consent": "配音音色取自本片原声该角色对白片段的克隆（内部演示，禁止外传）"
+  },
+  "video": {
+    "file": "video.mp4",
+    "duration_sec": 108.52,
+    "fps": 25,
+    "width": 876,
+    "height": 480
+  },
+  "speakers": [
+    {
+      "id": "dieyi",
+      "name": "程蝶衣",
+      "gender": "男",
+      "age_group": "青年",
+      "voice": "bawangbieji_dieyi"
+    },
+    {
+      "id": "xiaolou",
+      "name": "段小楼",
+      "gender": "男",
+      "age_group": "中年",
+      "voice": "bawangbieji_xiaolou"
+    }
+  ],
+  "sentences": [
+    {
+      "i": 0,
+      "speaker": "xiaolou",
+      "text": "不过是救人解难，玩玩呗，又不当真。",
+      "start": 0.1,
+      "end": 3.7,
+      "emotion": "amusement",
+      "strength": "normal"
+    },
+    {
+      "i": 1,
+      "speaker": "xiaolou",
+      "text": "蝶衣，",
+      "start": 4.95,
+      "end": 6.1,
+      "emotion": "affection",
+      "strength": "normal"
+    },
+    {
+      "i": 2,
+      "speaker": "xiaolou",
+      "text": "什么时候一起去逛逛，就知道了。",
+      "start": 6.3,
+      "end": 10.0,
+      "emotion": "amusement",
+      "strength": "normal"
+    },
+    {
+      "i": 3,
+      "speaker": "xiaolou",
+      "text": "兄弟，对不住！",
+      "start": 26.3,
+      "end": 28.0,
+      "emotion": "shame",
+      "strength": "normal"
+    },
+    {
+      "i": 4,
+      "speaker": "xiaolou",
+      "text": "师哥今儿神不在家，说走嘴了。",
+      "start": 29.1,
+      "end": 33.4,
+      "emotion": "shame",
+      "strength": "normal"
+    },
+    {
+      "i": 5,
+      "speaker": "xiaolou",
+      "text": "师哥该死！",
+      "start": 35.1,
+      "end": 37.3,
+      "emotion": "shame",
+      "strength": "strong"
+    },
+    {
+      "i": 6,
+      "speaker": "dieyi",
+      "text": "你忘了咱们是怎么唱红的了？",
+      "start": 40.4,
+      "end": 44.2,
+      "emotion": "bitterness",
+      "strength": "normal"
+    },
+    {
+      "i": 7,
+      "speaker": "dieyi",
+      "text": "不就凭了师傅一句话？",
+      "start": 46.4,
+      "end": 48.8,
+      "emotion": "bitterness",
+      "strength": "normal"
+    },
+    {
+      "i": 8,
+      "speaker": "xiaolou",
+      "text": "什么话？",
+      "start": 51.3,
+      "end": 53.0,
+      "emotion": "confusion",
+      "strength": "normal"
+    },
+    {
+      "i": 9,
+      "speaker": "dieyi",
+      "text": "从一而终！",
+      "start": 54.2,
+      "end": 56.9,
+      "emotion": "determination",
+      "strength": "strong"
+    },
+    {
+      "i": 10,
+      "speaker": "dieyi",
+      "text": "师哥，",
+      "start": 57.4,
+      "end": 58.1,
+      "emotion": "longing",
+      "strength": "normal"
+    },
+    {
+      "i": 11,
+      "speaker": "dieyi",
+      "text": "我要让你跟我……",
+      "start": 59.1,
+      "end": 60.1,
+      "emotion": "longing",
+      "strength": "normal"
+    },
+    {
+      "i": 12,
+      "speaker": "xiaolou",
+      "text": "不对。",
+      "start": 61.2,
+      "end": 62.2,
+      "emotion": "confusion",
+      "strength": "normal"
+    },
+    {
+      "i": 13,
+      "speaker": "dieyi",
+      "text": "就让我跟你好好唱一辈子戏，不行吗？",
+      "start": 62.6,
+      "end": 66.1,
+      "emotion": "longing",
+      "strength": "strong"
+    },
+    {
+      "i": 14,
+      "speaker": "xiaolou",
+      "text": "这不小半辈子都唱过来了吗？",
+      "start": 68.8,
+      "end": 70.4,
+      "emotion": "amusement",
+      "strength": "normal"
+    },
+    {
+      "i": 15,
+      "speaker": "dieyi",
+      "text": "不行！",
+      "start": 70.55,
+      "end": 71.2,
+      "emotion": "anger",
+      "strength": "strong"
+    },
+    {
+      "i": 16,
+      "speaker": "dieyi",
+      "text": "说的是一辈子，",
+      "start": 72.0,
+      "end": 73.1,
+      "emotion": "determination",
+      "strength": "normal"
+    },
+    {
+      "i": 17,
+      "speaker": "dieyi",
+      "text": "差一年、一个月、一天、一个时辰……",
+      "start": 73.4,
+      "end": 75.7,
+      "emotion": "determination",
+      "strength": "normal",
+      "prosody": [
+        "speed_slow"
+      ]
+    },
+    {
+      "i": 18,
+      "speaker": "dieyi",
+      "text": "都不算一辈子！",
+      "start": 76.1,
+      "end": 78.2,
+      "emotion": "determination",
+      "strength": "strong",
+      "prosody": [
+        "expressive_high"
+      ]
+    },
+    {
+      "i": 19,
+      "speaker": "xiaolou",
+      "text": "蝶衣，你可真是不疯魔不成活呀！",
+      "start": 85.2,
+      "end": 89.4,
+      "emotion": "helplessness",
+      "strength": "normal"
+    },
+    {
+      "i": 20,
+      "speaker": "xiaolou",
+      "text": "唱戏得疯魔不假，",
+      "start": 90.3,
+      "end": 92.45,
+      "emotion": "contemplation",
+      "strength": "normal"
+    },
+    {
+      "i": 21,
+      "speaker": "xiaolou",
+      "text": "可要是活着也疯魔……",
+      "start": 93.35,
+      "end": 95.1,
+      "emotion": "contemplation",
+      "strength": "normal"
+    },
+    {
+      "i": 22,
+      "speaker": "xiaolou",
+      "text": "在这人世上，",
+      "start": 96.0,
+      "end": 97.3,
+      "emotion": "helplessness",
+      "strength": "normal"
+    },
+    {
+      "i": 23,
+      "speaker": "xiaolou",
+      "text": "在这凡人堆里……",
+      "start": 98.0,
+      "end": 99.55,
+      "emotion": "helplessness",
+      "strength": "normal"
+    },
+    {
+      "i": 24,
+      "speaker": "xiaolou",
+      "text": "咱们可怎么活哟？",
+      "start": 100.8,
+      "end": 103.7,
+      "emotion": "helplessness",
+      "strength": "strong"
+    },
+    {
+      "i": 25,
+      "speaker": "xiaolou",
+      "text": "来，给师哥勾勾脸！",
+      "start": 105.9,
+      "end": 108.2,
+      "emotion": "affection",
+      "strength": "normal"
+    }
+  ]
+}

@@ -1,12 +1,14 @@
-"""有声书 / 播客生成 REST API（挂载在 ``/api/audiobook``）。"""
+"""有声书 / 播客 / 影视配音 REST API（挂载在 ``/api/audiobook``）。"""
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from wdnapps_audio_chat.cards.audiobook import dubbing as svc_dub
 from wdnapps_audio_chat.cards.audiobook import service as svc
 
 router = APIRouter(tags=["audiobook"])
@@ -17,6 +19,7 @@ class CreatePayload(BaseModel):
     scenario: str = "audiobook"
     text: str = ""
     upload_id: str = ""
+    title: str = ""
     owner: str = ""
     # 留空 = 交给后端按注册表回落
     narrator_voice: str = ""
@@ -68,6 +71,32 @@ class SentenceExpressivePayload(BaseModel):
 class ScriptImportPayload(BaseModel):
     model_config = {"extra": "ignore"}
     export: dict = Field(default_factory=dict)
+    owner: str = ""
+
+
+class ScriptJobImportPayload(CreatePayload):
+    export: dict = Field(default_factory=dict)
+
+
+class DubbingJobPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    clip_id: str = ""
+    owner: str = ""
+
+
+class DubbingSynthPayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    owner: str = ""
+    force: bool = False
+
+
+class DubbingSentencePayload(BaseModel):
+    model_config = {"extra": "ignore"}
+    index: int = 0
+    emotion: Optional[str] = None
+    strength: Optional[str] = None
+    prosody: Optional[list] = None
+    voice: Optional[str] = None
     owner: str = ""
 
 
@@ -140,6 +169,14 @@ async def post_create(payload: CreatePayload) -> dict:
     try:
         job = svc.create_job(payload.model_dump())
         return {"ok": True, "job": job}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/import-script")
+async def post_import_script_job(payload: ScriptJobImportPayload) -> dict:
+    try:
+        return svc.import_script_job(payload.model_dump(), owner=payload.owner)
     except Exception as exc:  # noqa: BLE001
         raise _http_err(exc) from exc
 
@@ -288,3 +325,121 @@ async def get_audio(job_id: str, name: str):
     if not p.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(str(p), media_type="audio/mpeg", filename=name)
+
+
+# ---- 影视配音（第三场景）：片单 / 预置 / 任务 / 合成 / 成品 / 导出导入 ----
+@router.get("/dubbing/clips")
+async def get_dubbing_clips() -> dict:
+    try:
+        return {"ok": True, "clips": svc_dub.list_clips()}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/dubbing/clips/{clip_id}")
+async def get_dubbing_clip(clip_id: str) -> dict:
+    try:
+        return {"ok": True, "clip": svc_dub.get_clip(clip_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/dubbing/clips/{clip_id}/video")
+async def get_dubbing_clip_video(clip_id: str):
+    """原片视频（FileResponse 自带 Range 支持；clip_id 过正则 + 根目录闸）。"""
+    try:
+        p = svc_dub.clip_video_path(clip_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+    return FileResponse(str(p), media_type="video/mp4",
+                        filename=p.name, content_disposition_type="inline")
+
+
+@router.get("/dubbing/clips/{clip_id}/poster")
+async def get_dubbing_clip_poster(clip_id: str):
+    try:
+        p = svc_dub.clip_poster_path(clip_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+    media = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+    return FileResponse(str(p), media_type=media,
+                        filename=p.name, content_disposition_type="inline")
+
+
+@router.get("/dubbing/clips/{clip_id}/dubbed")
+async def get_dubbing_clip_dubbed(clip_id: str):
+    """预合成成品（只读，不触发合成；点开片段即可对比）。未预合成返回 404。"""
+    try:
+        p = svc_dub.clip_dubbed_paths(clip_id)[0]
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+    return FileResponse(str(p), media_type="video/mp4",
+                        filename="dubbed-%s.mp4" % clip_id, content_disposition_type="inline")
+
+
+@router.get("/dubbing/clips/{clip_id}/dubbed/report")
+async def get_dubbing_clip_dubbed_report(clip_id: str) -> dict:
+    try:
+        return {"ok": True, "report": svc_dub.clip_dubbed_report(clip_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/dubbing/jobs")
+async def post_dubbing_job(payload: DubbingJobPayload) -> dict:
+    try:
+        job = svc_dub.create_job(payload.clip_id, owner=payload.owner)
+        return {"ok": True, "job": job}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/dubbing/synthesize")
+async def post_dubbing_synthesize(job_id: str, payload: DubbingSynthPayload) -> dict:
+    try:
+        return svc_dub.start_synthesis(job_id, owner=payload.owner, force=payload.force)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/dubbing/stop")
+async def post_dubbing_stop(job_id: str, payload: StopPayload) -> dict:
+    try:
+        return svc_dub.stop_job(job_id, owner=payload.owner)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.get("/jobs/{job_id}/dubbing/video")
+async def get_dubbing_video(job_id: str):
+    """成品 MP4。"""
+    try:
+        p = svc_dub.job_video_path(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+    return FileResponse(str(p), media_type="video/mp4",
+                        filename=p.name, content_disposition_type="inline")
+
+
+@router.get("/jobs/{job_id}/dubbing/export")
+async def get_dubbing_export(job_id: str) -> dict:
+    try:
+        return svc_dub.export_script(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/dubbing/import")
+async def post_dubbing_import(job_id: str, payload: ScriptImportPayload) -> dict:
+    try:
+        return svc_dub.import_script(job_id, {"export": payload.export})
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+@router.post("/jobs/{job_id}/dubbing/sentences")
+async def post_dubbing_sentence(job_id: str, payload: DubbingSentencePayload) -> dict:
+    try:
+        return svc_dub.update_sentence(job_id, payload.model_dump())
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc

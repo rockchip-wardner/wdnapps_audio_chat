@@ -19,6 +19,10 @@
     audiobook: "夜色沉沉，小镇的灯火一盏盏熄灭。她坐在窗前，望着远处起伏的山影，心里忽然涌上一阵久违的安宁。风从山谷吹来，带着松针和泥土的气息，像是把白天的疲惫轻轻拂去。明天，她打算沿着那条旧石阶一直走到山顶，去看一场很久没有看过的日出。",
     podcast: "主持人：今天请到的是在山区教了二十年书的周老师。周老师您好，先跟听众打个招呼。\n嘉宾：主持人好，各位听众好，我是周屿。\n主持人：这些年乡村教育最大的变化是什么？\n嘉宾：最明显的是孩子们能读到的书变多了，教室里也终于装上了暖气。\n主持人：那还有什么让您头疼的事？\n嘉宾：年轻老师留不住，这一直是最难的题。不过现在不少家长开始主动关心孩子的阅读习惯，周末还会陪孩子一起读书。\n主持人：谢谢周老师，也祝山里的孩子们越来越好。\n嘉宾：谢谢，也祝各位听众听得开心。",
   };
+  const DEMO_TITLE = {
+    audiobook: "小镇的日出",
+    podcast: "山区教书二十年的周老师",
+  };
 
   const st = {
     autoSynth: false,
@@ -41,6 +45,14 @@
     brokenPreview: [],
     // 用户是否手动改过旁白音色；没改过则提交 narrator_auto=true，由后端按旁白规则自动选
     narratorTouched: false,
+    // 影视配音场景
+    dubbingClips: [],
+    dubbingClipsLoaded: false,
+    dubbingReport: null,
+    dubbingBusy: false,
+    // 历史记录（有声小说 / 播客对谈：已完成任务）
+    historyJobs: [],
+    historyLoaded: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -216,6 +228,7 @@
     return {
       scenario: $("ab-scenario").value,
       input_mode: $("ab-input-mode").value,
+      title: ($("ab-title") ? $("ab-title").value.trim() : ""),
       text: $("ab-text").value,
       narrator_voice: $("ab-narrator-voice").value,
       narrator_auto: !st.narratorTouched,
@@ -247,6 +260,7 @@
     set("ab-scenario", opts.scenario || "audiobook");
     set("ab-input-mode", opts.input_mode || "paste");
     if (opts.text !== undefined && opts.text !== null) set("ab-text", opts.text);
+    set("ab-title", opts.title || "");
     setVoice("ab-narrator-voice", opts.narrator_voice, "");
     // 向导快照显式给了旁白音色就按“用户已选”处理；narrator_auto=true 时才交给后端自动选
     st.narratorTouched = !!(opts.narrator_voice && opts.narrator_auto !== true);
@@ -292,6 +306,31 @@
     document.querySelectorAll("#page-audiobook [data-scope]").forEach((el) => {
       el.classList.toggle("hidden", el.getAttribute("data-scope") !== scenario);
     });
+    document.querySelectorAll("#page-audiobook [data-non-dubbing]").forEach((el) => {
+      el.classList.toggle("hidden", scenario === "dubbing");
+    });
+    if (scenario === "dubbing") {
+      loadDubbingClipsOnce();
+      scheduleFitDubbingClipsHeight();
+    }
+    // 右侧结果卡片按当前场景 + 已载入任务显隐：切走场景后不残留上一场景的卡片
+    const isDub = scenario === "dubbing";
+    const showDubCards = isDub && isDubbingJob(st.job) && !!st.script;
+    ["ab-dub-result-card", "ab-dub-clip-card"].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.toggle("hidden", !showDubCards);
+    });
+    const scriptCard = $("ab-script-card");
+    if (scriptCard) scriptCard.classList.toggle("hidden", isDub || !st.script || isDubbingScript(st.script));
+    const filesCard = $("ab-files-card");
+    if (filesCard) filesCard.classList.toggle("hidden", isDub || !(st.files || []).length);
+    if (!isDub) {
+      ["ab-dub-video-src", "ab-dub-video-out"].forEach((id) => {
+        const v = $(id);
+        if (v && !v.paused) { try { v.pause(); } catch (_) {} }
+      });
+      loadHistory(false);
+    }
     const mode = $("ab-input-mode") ? $("ab-input-mode").value : "paste";
     document.querySelectorAll("#ab-mode-tabs [data-mode]").forEach((b) => {
       const on = b.getAttribute("data-mode") === mode;
@@ -400,6 +439,7 @@
     }
     st.script = null;
     st.lastLoadedScriptKey = "";
+    clearDubbingUI();
     updateDebug();
   }
   function updateDebug() {
@@ -511,7 +551,7 @@
         setHint("脚本分析失败，未自动开始合成", true);
       }
       if (status === "script_ready") {
-        setHint("脚本已就绪，可点击「开始合成」");
+        setHint(isDubbingJob(st.job) ? "台词已载入，可点击「一键合成配音」" : "脚本已就绪，可点击「开始合成」");
       } else if (status === "analyzing") {
         const ap = Number((st.job.progress || {}).analyze_pct || 0);
         setHint("正在分析脚本 " + ap + "%…");
@@ -521,6 +561,7 @@
       if (status === "done" && !st.filesLoaded) {
         await loadFiles();
         setHint("合成完成");
+        loadHistory(true);
       }
       if (!["analyzing", "synthesizing", "merging"].includes(status)) stopPolling();
     } catch (e) {
@@ -530,7 +571,9 @@
   }
 
   function renderJob() {
-    const job = st.job;
+    const sc = currentScenario();
+    // 任务进度只反映当前场景的任务：其他场景的已载入任务不在这里显示（切回该场景时再显示）
+    const job = (st.job && (sc === "dubbing" ? isDubbingJob(st.job) : !isDubbingJob(st.job))) ? st.job : null;
     const pageEl = $("page-audiobook");
     const badge = $("ab-job-status");
     const meta = $("ab-job-meta");
@@ -548,17 +591,24 @@
       if (ptext) ptext.textContent = "尚未创建任务";
       if (deg) deg.classList.add("hidden");
       if (emptyEl) emptyEl.classList.remove("hidden");
+      const importEmptyBtn = $("ab-import-script-empty-btn");
+      if (importEmptyBtn) importEmptyBtn.classList.remove("hidden");
       const createBtn = $("ab-create-btn"); if (createBtn) createBtn.disabled = false;
       const synthBtn = $("ab-synth-btn"); if (synthBtn) synthBtn.disabled = true;
       const stopBtn = $("ab-stop-btn"); if (stopBtn) stopBtn.disabled = true;
       const clearBtn = $("ab-clear-btn"); if (clearBtn) clearBtn.disabled = true;
       const mergeBtn = $("ab-merge-btn"); if (mergeBtn) mergeBtn.disabled = true;
+      ["ab-dub-synth-btn", "ab-dub-force-btn", "ab-dub-stop-btn", "ab-dub-clear-btn"].forEach((id) => {
+        const el = $(id); if (el) el.disabled = true;
+      });
       updateDebug();
       return;
     }
     const status = job.status || "created";
     if (pageEl) pageEl.setAttribute("data-job-state", status);
     if (emptyEl) emptyEl.classList.add("hidden");
+    const importEmptyBtn = $("ab-import-script-empty-btn");
+    if (importEmptyBtn) importEmptyBtn.classList.add("hidden");
     if (badge) {
       badge.textContent = STATUS_TEXT[status] || status;
       badge.setAttribute("data-state", status);
@@ -579,9 +629,10 @@
     if (pctEl) pctEl.textContent = pct + "%";
     if (meta) {
       const parts = [];
+      if (job.title) parts.push(String(job.title));
       if (job.chars) parts.push(job.chars + " 字");
       if (job.chapters && job.chapters.length) parts.push(job.chapters.length + " 章");
-      if (total) parts.push(`run ${done}/${total}`);
+      if (total) parts.push((job.scenario === "dubbing" ? "句 " : "run ") + done + "/" + total);
       if (job.elapsed_sec) parts.push("已用 " + Math.round(job.elapsed_sec) + " s");
       if (job.eta_sec) parts.push("预计剩余 " + Math.round(job.eta_sec) + " s");
       meta.textContent = parts.join(" · ");
@@ -590,8 +641,8 @@
       let t = prog.current || "";
       if (job.error) t = (t ? t + " · " : "") + job.error;
       if (!t) {
-        if (status === "done") t = "全部片段已合成并合并完成";
-        else if (status === "script_ready") t = "脚本已就绪，可点击「开始合成」";
+        if (status === "done") t = job.scenario === "dubbing" ? "配音成品已生成，可在下方对比原片" : "全部片段已合成并合并完成";
+        else if (status === "script_ready") t = job.scenario === "dubbing" ? "台词已载入，可点击「一键合成配音」" : "脚本已就绪，可点击「开始合成」";
         else if (status === "analyzing") t = "正在分析脚本…";
         else if (status === "stopped") t = "任务已停止";
         else if (status === "failed") t = "任务失败";
@@ -614,6 +665,11 @@
     const stopBtn = $("ab-stop-btn"); if (stopBtn) stopBtn.disabled = !running;
     const clearBtn = $("ab-clear-btn"); if (clearBtn) clearBtn.disabled = !st.jobId;
     const mergeBtn = $("ab-merge-btn"); if (mergeBtn) mergeBtn.disabled = running || status !== "done";
+    const canDubSynth = !running && ["script_ready", "stopped", "failed", "done"].includes(status);
+    const dSynth = $("ab-dub-synth-btn"); if (dSynth) dSynth.disabled = !canDubSynth;
+    const dForce = $("ab-dub-force-btn"); if (dForce) dForce.disabled = !canDubSynth;
+    const dStop = $("ab-dub-stop-btn"); if (dStop) dStop.disabled = !running;
+    const dClear = $("ab-dub-clear-btn"); if (dClear) dClear.disabled = !st.jobId;
     updateDebug();
   }
 
@@ -631,7 +687,12 @@
   function renderScript() {
     const card = $("ab-script-card");
     const script = st.script;
-    if (!card || !script) return;
+    if (!script) return;
+    if (isDubbingScript(script) || isDubbingJob(st.job)) {
+      renderDubbingScript();
+      return;
+    }
+    if (!card) return;
     card.classList.remove("hidden");
     const chapters = script.chapters || [];
     const sents = [];
@@ -645,7 +706,7 @@
     } else if (tg.actual_minutes) {
       tgText = `实际约 ${tg.actual_minutes} 分钟`;
     }
-    const modeText = script.mode ? String(script.mode) : "-";
+    const modeText = script.mode === "imported" ? "导入" : (script.mode ? String(script.mode) : "-");
     const mkNotice = $("ab-marker-notice");
     if (mkNotice) {
       const msg = script.notice || "";
@@ -1052,8 +1113,66 @@
     }
   }
 
+  async function importScriptAsJobFile(ev) {
+    const inp = ev && ev.target;
+    const file = inp && inp.files && inp.files[0];
+    if (!file) return;
+    setError("");
+    try {
+      setHint("读取分句 JSON…");
+      let data = null;
+      try { data = JSON.parse(await file.text()); } catch (_) { throw new Error("文件不是合法的 JSON"); }
+      const f = readForm();
+      const body = {
+        export: data,
+        scenario: f.scenario,
+        title: f.title,
+        narrator_voice: f.narrator_voice,
+        narrator_auto: f.narrator_auto,
+        multi_voice: f.multi_voice,
+        emotion_mode: f.emotion_mode,
+        unified_emotion: f.unified_emotion,
+        expressiveness: f.expressiveness,
+        granularity: f.granularity,
+        run_max_chars: f.run_max_chars,
+        host_a_voice: f.host_a_voice,
+        host_b_voice: f.host_b_voice,
+        target_minutes: f.target_minutes,
+        owner: OWNER,
+      };
+      setHint("导入分句 JSON…");
+      const r = await api("/jobs/import-script", { method: "POST", body: JSON.stringify(body) });
+      if (!r || !r.job) throw new Error("导入失败：返回为空");
+      const job = r.job;
+      stopPolling();
+      st.autoSynth = false;
+      st.jobId = job.id;
+      resetResultCards();
+      st.job = job;
+      st.filesLoaded = false;
+      const scEl = $("ab-scenario");
+      if (scEl && job.scenario && scEl.value !== job.scenario) scEl.value = job.scenario;
+      syncControls();
+      renderJob();
+      renderHistory();
+      await loadScript();
+      const ap = (r && r.applied) || {};
+      setHint("已导入分句 JSON（" + (ap.chapters || 0) + " 章 / " + (ap.sentences || 0) + " 句 / " +
+        (ap.speakers || 0) + " 个角色），可点击「开始合成」", false);
+    } catch (e) {
+      setHint("导入失败", true);
+      setError(e.message);
+    } finally {
+      try { if (inp) inp.value = ""; } catch (_) {}
+    }
+  }
+
   async function startSynth() {
     if (!st.jobId) return;
+    if (isDubbingJob(st.job) || isDubbingScript(st.script)) {
+      await startDubbingSynth(false);
+      return;
+    }
     setError("");
     try {
       setHint("开始合成…");
@@ -1069,7 +1188,8 @@
     st.autoSynth = false;
     try {
       setHint("停止中…");
-      await api("/jobs/" + jobId + "/stop", { method: "POST", body: JSON.stringify({ owner: OWNER }) });
+      const stopPath = isDubbingJob(st.job) ? "/jobs/" + jobId + "/dubbing/stop" : "/jobs/" + jobId + "/stop";
+      await api(stopPath, { method: "POST", body: JSON.stringify({ owner: OWNER }) });
       const r = await api("/jobs/" + jobId);
       if (st.jobId !== jobId) return;
       st.job = r.job;
@@ -1089,6 +1209,8 @@
     st.jobId = null; st.job = null;
     resetResultCards();
     renderJob();
+    renderHistory();
+    if (st.dubbingClipsLoaded) renderDubbingClips();
     setHint("已清空任务");
     setError("");
   }
@@ -1105,6 +1227,11 @@
 
   async function loadFiles() {
     if (!st.jobId) return;
+    if (isDubbingJob(st.job) || isDubbingScript(st.script)) {
+      st.filesLoaded = true;
+      await showDubbingCompare();
+      return;
+    }
     const jobId = st.jobId;
     try {
       const both = await Promise.all([
@@ -1203,6 +1330,530 @@
     updateDebug();
   }
 
+
+  // ---- 影视配音（第三场景） ----
+  function currentScenario() {
+    return $("ab-scenario") ? $("ab-scenario").value : "audiobook";
+  }
+  function isDubbingJob(job) {
+    return !!(job && job.scenario === "dubbing");
+  }
+  function isDubbingScript(script) {
+    return !!(script && (script.kind === "dubbing-script" || script.scenario === "dubbing"));
+  }
+  function fmtClock(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const r = String(Math.round(s - m * 60)).padStart(2, "0");
+    return m + ":" + r;
+  }
+
+  async function loadDubbingClips(force) {
+    if (st.dubbingClipsLoaded && !force) return;
+    const box = $("ab-dub-clips");
+    const empty = $("ab-dub-clips-empty");
+    if (empty) { empty.textContent = "正在加载片单…"; empty.classList.remove("hidden"); }
+    try {
+      const r = await api("/dubbing/clips");
+      st.dubbingClips = r.clips || [];
+      st.dubbingClipsLoaded = true;
+      renderDubbingClips();
+    } catch (e) {
+      if (box) box.innerHTML = "";
+      if (empty) { empty.textContent = "片单加载失败：" + e.message; empty.classList.remove("hidden"); }
+    }
+  }
+  function loadDubbingClipsOnce() {
+    if (!st.dubbingClipsLoaded) loadDubbingClips(false);
+  }
+  // 静默刷新片单（不闪「正在加载片单…」）：合成完成后更新「已预合成」徽章
+  async function refreshDubbingClipsQuiet() {
+    try {
+      const r = await api("/dubbing/clips");
+      st.dubbingClips = r.clips || [];
+      st.dubbingClipsLoaded = true;
+      renderDubbingClips();
+    } catch (_) {}
+  }
+
+  // 片段片单高度自适应：窗口够高时全部片段展开（无滚动条），不够高时列表内滚动，页面不被撑长。
+  let _fitClipsTimer = null;
+  function fitDubbingClipsHeight() {
+    const box = $("ab-dub-clips");
+    if (!box || currentScenario() !== "dubbing") return;
+    if (!box.getClientRects().length) return;
+    box.style.maxHeight = "none";
+    const rect = box.getBoundingClientRect();
+    const top = rect.top + window.scrollY;
+    const contentH = box.scrollHeight;
+    const doc = document.documentElement;
+    const boxBottomDoc = rect.bottom + window.scrollY;
+    // 仅页面超出一屏时才扣列表下方占位，否则 scrollHeight 被视口垫高会出现假滚动条。
+    const bottomOverhead = doc.scrollHeight > window.innerHeight + 1
+      ? Math.max(0, doc.scrollHeight - boxBottomDoc) : 0;
+    const avail = Math.floor(window.innerHeight - top - bottomOverhead - 8);
+    box.style.maxHeight = Math.max(240, Math.min(contentH, avail)) + "px";
+  }
+  function scheduleFitDubbingClipsHeight() {
+    if (_fitClipsTimer) clearTimeout(_fitClipsTimer);
+    _fitClipsTimer = setTimeout(() => { _fitClipsTimer = null; fitDubbingClipsHeight(); }, 60);
+  }
+
+  function renderDubbingClips() {
+    const box = $("ab-dub-clips");
+    const empty = $("ab-dub-clips-empty");
+    if (!box) return;
+    const clips = st.dubbingClips || [];
+    const cur = (st.job && st.job.clip_id) || "";
+    if (!clips.length) {
+      box.innerHTML = "";
+      if (empty) {
+        empty.textContent = "暂无可选片段：请把预置脚本放到 cards/audiobook/presets/dubbing/，并用 scripts/prepare_dubbing_clip.py 放置原片";
+        empty.classList.remove("hidden");
+      }
+      return;
+    }
+    if (empty) empty.classList.add("hidden");
+    box.innerHTML = clips.map((c) => {
+      const poster = c.poster_url
+        ? `<img class="ab-dub-poster" src="${esc(c.poster_url)}" alt="" loading="lazy" />`
+        : `<span class="ab-dub-poster ab-dub-poster-ph">${esc(String(c.title || c.clip_id || "?").slice(0, 1))}</span>`;
+      const badges = ['<span class="ab-dub-badge">内部演示</span>'];
+      if (c.cached) badges.push('<span class="ab-dub-badge is-ok">已预合成</span>');
+      if (!c.has_video) badges.push('<span class="ab-dub-badge is-warn">缺原片</span>');
+      const active = c.clip_id === cur ? " is-active" : "";
+      return `<button type="button" class="ab-dub-clip${active}" data-clip-id="${esc(c.clip_id)}">
+        ${poster}
+        <span class="ab-dub-clip-body">
+          <span class="ab-dub-clip-title">${esc(c.title || c.clip_id)}</span>
+          <span class="ab-dub-clip-meta">${fmtClock(c.duration_sec)} · ${Number(c.speaker_count || 0)} 人 · ${Number(c.sentence_count || 0)} 句</span>
+          <span class="ab-dub-clip-badges">${badges.join("")}</span>
+        </span>
+      </button>`;
+    }).join("");
+    scheduleFitDubbingClipsHeight();
+  }
+
+  async function createDubbingJob(clipId) {
+    setError("");
+    setHint("创建配音任务…");
+    try {
+      const r = await api("/dubbing/jobs", {
+        method: "POST",
+        body: JSON.stringify({ clip_id: clipId, owner: OWNER }),
+      });
+      if (!r || !r.job) throw new Error("创建配音任务失败");
+      stopPolling();
+      st.autoSynth = false;
+      st.jobId = r.job.id;
+      st.job = r.job;
+      resetResultCards();
+      renderJob();
+      renderDubbingClips();
+      await loadScript();
+      await showDubbingCompare();
+      setHint(dubClipInfo(clipId).cached
+        ? "已载入片段：右侧是预合成成品，可直接点播放对比；想重做点「强制重新合成」"
+        : "已载入片段：原片可直接播放；该片段尚未预合成成品，点「一键合成配音」生成");
+      return st.jobId;
+    } catch (e) {
+      setError(e.message);
+      setHint("创建配音任务失败", true);
+      throw e;
+    }
+  }
+
+  async function startDubbingSynth(force) {
+    if (!st.jobId) return;
+    const jobId = st.jobId;
+    setError("");
+    try {
+      setHint(force ? "强制重新合成（跳过缓存）…" : "一键合成配音…");
+      st.filesLoaded = false;
+      const r = await api("/jobs/" + jobId + "/dubbing/synthesize", {
+        method: "POST",
+        body: JSON.stringify({ owner: OWNER, force: !!force }),
+      });
+      if (st.jobId !== jobId) return;
+      if (r && r.cached) {
+        const jr = await api("/jobs/" + jobId);
+        if (st.jobId !== jobId) return;
+        st.job = jr.job;
+        renderJob();
+        await showDubbingCompare();
+        setHint("已命中预合成缓存（可点「强制重新合成」重做）");
+        return;
+      }
+      setHint("已启动配音合成…");
+      await showDubbingCompare({ busy: true });
+      startPolling();
+    } catch (e) {
+      setError(e.message);
+      setHint("启动配音合成失败", true);
+    }
+  }
+
+  function clearDubbingResultUI() {
+    const card = $("ab-dub-result-card");
+    if (card) card.classList.add("hidden");
+    ["ab-dub-video-src", "ab-dub-video-out"].forEach((id) => {
+      const v = $(id);
+      if (!v) return;
+      try { v.pause(); } catch (_) {}
+      v.removeAttribute("src");
+      v.removeAttribute("data-src");
+      try { v.load(); } catch (_) {}
+    });
+    const w = $("ab-dub-warnings"); if (w) w.innerHTML = "";
+    st.dubbingReport = null;
+  }
+
+  function clearDubbingUI() {
+    const card = $("ab-dub-clip-card");
+    if (card) card.classList.add("hidden");
+    const tbody = $("ab-dub-sentences-body"); if (tbody) tbody.innerHTML = "";
+    const stats = $("ab-dub-clip-stats"); if (stats) stats.innerHTML = "";
+    const meta = $("ab-dub-clip-meta"); if (meta) meta.textContent = "";
+    clearDubbingResultUI();
+  }
+
+  function updateDubbingRowStates() {
+    const tbody = $("ab-dub-sentences-body");
+    if (!tbody) return;
+    const rep = st.dubbingReport;
+    const byIdx = {};
+    if (rep && Array.isArray(rep.placements)) {
+      rep.placements.forEach((pl) => { byIdx[Number(pl.index)] = pl; });
+    }
+    const failed = new Set();
+    if (rep && Array.isArray(rep.failed_runs)) {
+      rep.failed_runs.forEach((f) => failed.add(Number(f.index)));
+    }
+    tbody.querySelectorAll("tr.ab-dub-sentence").forEach((tr) => {
+      const idx = Number(tr.getAttribute("data-index"));
+      tr.classList.remove("is-done", "is-reused", "is-drift", "is-failed");
+      if (failed.has(idx)) { tr.classList.add("is-failed"); return; }
+      const pl = byIdx[idx];
+      if (!pl) return;
+      tr.classList.add("is-done");
+      if (pl.reused) tr.classList.add("is-reused");
+      if (Number(pl.drift_sec || 0) > 0.05) tr.classList.add("is-drift");
+    });
+  }
+
+  function renderDubbingScript() {
+    const script = st.script;
+    if (!script) return;
+    const card = $("ab-dub-clip-card");
+    if (!card) return;
+    const dubMeta = script.dubbing || {};
+    const clipId = dubMeta.clip_id || script.clip_id || "";
+    const title = dubMeta.title || script.title || clipId;
+    const source = dubMeta.source || script.source || {};
+    const video = dubMeta.video || script.video || {};
+    const speakers = dubMeta.speakers || script.speakers || [];
+    const sents = [];
+    (script.chapters || []).forEach((ch) => (ch.sentences || []).forEach((x) => sents.push(x)));
+    card.classList.remove("hidden");
+    const metaEl = $("ab-dub-clip-meta");
+    if (metaEl) {
+      const bits = [];
+      if (source.work) bits.push("《" + source.work + "》" + (source.year ? "(" + source.year + ")" : ""));
+      if (source.timecode) bits.push("时间码 " + source.timecode);
+      if (source.recorded_at) bits.push("录制 " + source.recorded_at);
+      bits.push("原片 " + fmtClock(video.duration_sec));
+      metaEl.textContent = title + (bits.length ? " · " + bits.join(" · ") : "");
+    }
+    const stats = $("ab-dub-clip-stats");
+    if (stats) {
+      const chips = [];
+      chips.push(`<span class="ab-stat-chip"><span class="ab-stat-num">${sents.length}</span> 句</span>`);
+      chips.push(`<span class="ab-stat-chip"><span class="ab-stat-num">${speakers.length}</span> 人</span>`);
+      chips.push('<span class="ab-stat-chip is-warm">内部演示</span>');
+      stats.innerHTML = chips.join("");
+    }
+    const tbody = $("ab-dub-sentences-body");
+    if (tbody) {
+      const running = !!(st.job && ["synthesizing", "merging"].includes(st.job.status));
+      const spkName = {};
+      speakers.forEach((sp) => { spkName[sp.id] = sp.name || sp.id; });
+      const dis = running ? " disabled" : "";
+      tbody.innerHTML = sents.map((x, idx) => {
+        const emo = x.emotion || "contemplation";
+        const stg = String(x.strength || "").toLowerCase();
+        const voice = x.voice || "";
+        const known = st.voices.some((v) => v.id === voice);
+        const vOpts = (!known && voice)
+          ? `<option value="${esc(voice)}" disabled selected>已删除音色 ${esc(voice)}</option>` + groupedOptionsHtml(voiceOptions(), "")
+          : groupedOptionsHtml(voiceOptions(), voice);
+        const emoOpts = emotionOptions().map((e) =>
+          `<option value="${esc(e.id)}"${e.id === emo ? " selected" : ""}>${esc(e.label)}</option>`).join("");
+        const stgOpts = [["", "默认"], ["strong", "强"], ["normal", "正常"], ["weak", "弱"]].map((it) =>
+          `<option value="${it[0]}"${it[0] === stg ? " selected" : ""}>${it[1]}</option>`).join("");
+        return `<tr class="ab-dub-sentence" data-index="${idx}">
+          <td class="ab-dub-col-idx">${idx + 1}</td>
+          <td class="ab-dub-col-time">${esc(Number(x.start || 0).toFixed(2))}–${esc(Number(x.end || 0).toFixed(2))}s</td>
+          <td class="ab-dub-col-spk">${esc(spkName[x.speaker] || x.speaker || "")}</td>
+          <td class="ab-dub-col-text">${esc(x.text || "")}</td>
+          <td><select class="ab-dub-sel" data-role="emotion" aria-label="情绪"${dis}>${emoOpts}</select></td>
+          <td><select class="ab-dub-sel" data-role="strength" aria-label="强弱"${dis}>${stgOpts}</select></td>
+          <td><select class="ab-dub-sel" data-role="voice" aria-label="音色"${dis}>${vOpts}</select></td>
+          <td class="ab-preview-cell"><button type="button" class="ab-btn ab-btn-mini ab-preview-btn" title="试听当前音色" aria-label="试听当前音色">${previewIcon(false)}</button></td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="8">暂无台词</td></tr>';
+      syncPreviewButtons();
+      updateDubbingRowStates();
+    }
+    updateDebug();
+  }
+
+  async function saveDubbingSentence(index, sel, role) {
+    if (!st.jobId) return;
+    const jobId = st.jobId;
+    const payload = { index: Number(index), owner: OWNER };
+    payload[role] = sel.value;
+    sel.disabled = true;
+    setError("");
+    try {
+      setHint("保存台词设置…");
+      const r = await api("/jobs/" + jobId + "/dubbing/sentences", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (st.jobId !== jobId) return;
+      if (r && r.changed === false) { sel.disabled = false; return; }
+      await loadScript();
+      if (st.jobId !== jobId) return;
+      await showDubbingCompare({ stale: true });
+      const jr = await api("/jobs/" + jobId);
+      if (st.jobId !== jobId) return;
+      st.job = jr.job;
+      renderJob();
+      setHint("已修改第 " + (Number(index) + 1) + " 句；重新合成时只重做受影响的那一句", false);
+    } catch (e) {
+      setError(e.message);
+      setHint("保存失败，已恢复", true);
+      await loadScript();
+    }
+  }
+
+  function setDubVideoSrc(v, url) {
+    if (!v) return;
+    if (!url) {
+      try { v.pause(); } catch (_) {}
+      v.removeAttribute("src");
+      v.removeAttribute("data-src");
+      try { v.load(); } catch (_) {}
+      return;
+    }
+    if (v.getAttribute("data-src") === url) return;
+    v.setAttribute("data-src", url);
+    v.src = url;
+    try { v.load(); } catch (_) {}
+  }
+
+  function dubClipInfo(clipId) {
+    return (st.dubbingClips || []).find((c) => c.clip_id === clipId) || {};
+  }
+
+  // 点开片段即可对比：成品优先用本任务刚合成的，其次用预合成成品。
+  // opts.stale：只展示预合成成品；opts.busy：正在重新合成，保留现有成品并提示。
+  async function showDubbingCompare(opts) {
+    opts = opts || {};
+    const jobId = st.jobId;
+    const job = st.job || {};
+    const dubMeta = (st.script && (st.script.dubbing || {})) || {};
+    const clipId = job.clip_id || dubMeta.clip_id || (st.script && st.script.clip_id) || "";
+    const card = $("ab-dub-result-card");
+    if (!card || !clipId) return;
+    const srcVideo = $("ab-dub-video-src");
+    const outVideo = $("ab-dub-video-out");
+    const outEmpty = $("ab-dub-out-empty");
+    // 每次都取一次单片段信息：片单列表可能是上次刷新的旧快照（预合成状态会变）
+    let clip = {};
+    try {
+      const cr = await api("/dubbing/clips/" + encodeURIComponent(clipId));
+      if (cr && cr.clip) clip = cr.clip;
+    } catch (_) { clip = dubClipInfo(clipId); }
+    const jobHasVideo = !opts.stale && (job.files || []).some((f) => f.kind === "video");
+    const hasPredub = !!clip.cached;
+    setDubVideoSrc(srcVideo, "/api/audiobook/dubbing/clips/" + encodeURIComponent(clipId) + "/video");
+    let outUrl = "";
+    let report = {};
+    let source = "";
+    if (jobHasVideo) {
+      source = "job";
+      outUrl = "/api/audiobook/jobs/" + encodeURIComponent(jobId) + "/dubbing/video?v=" +
+        encodeURIComponent(String(job.updated || Date.now()));
+      try {
+        const rr = await api("/jobs/" + jobId + "/report");
+        report = rr.report || {};
+      } catch (_) { report = {}; }
+    } else if (hasPredub) {
+      source = "predub";
+      outUrl = "/api/audiobook/dubbing/clips/" + encodeURIComponent(clipId) + "/dubbed?v=" +
+        encodeURIComponent(String(clip.signature || ""));
+      try {
+        const rr = await api("/dubbing/clips/" + encodeURIComponent(clipId) + "/dubbed/report");
+        report = rr.report || {};
+      } catch (_) { report = {}; }
+    }
+    if (st.jobId !== jobId) return;
+    st.dubbingReport = report;
+    card.classList.remove("hidden");
+    setDubVideoSrc(outVideo, outUrl);
+    if (outVideo) outVideo.classList.toggle("hidden", !outUrl);
+    if (outEmpty) {
+      outEmpty.classList.toggle("hidden", !!outUrl);
+      outEmpty.textContent = opts.stale
+        ? "该片段尚未预合成成品：点「强制重新合成」按当前设置生成后即可对比。"
+        : "该片段尚未预合成成品：点「一键合成配音」生成后即可对比。";
+    }
+    const warnBox = $("ab-dub-warnings");
+    if (warnBox) {
+      const ws = [];
+      if (opts.busy) ws.push("正在重新合成：右侧暂为已有成品，合成完成后自动更新。");
+      if (opts.stale) ws.push("台词或配音设置已修改：右侧仍是按原始预置预合成的成品，重新合成后才会更新。");
+      warnBox.innerHTML = ws.length
+        ? ws.map((w) => `<div class="ab-banner ab-banner-warn">${esc(w)}</div>`).join("")
+        : "";
+    }
+    const badge = $("ab-dub-cache-badge");
+    if (badge) badge.textContent = (source === "predub" || report.cached) ? "已预合成 · 内部演示" : "内部演示";
+    if (source === "job") refreshDubbingClipsQuiet();
+    updateDubbingRowStates();
+    updateDebug();
+  }
+
+  async function exportDubbingScript() {
+    if (!st.jobId) return;
+    const jobId = st.jobId;
+    setError("");
+    try {
+      setHint("导出配音脚本…");
+      const r = await api("/jobs/" + jobId + "/dubbing/export");
+      if (st.jobId !== jobId) return;
+      if (!r || !r.export) throw new Error("导出内容为空");
+      const name = r.filename || ("dubbing-script-" + jobId + ".json");
+      downloadJsonFile(name, r.export);
+      setHint("配音脚本已导出：" + name, false);
+    } catch (e) {
+      setHint("导出失败", true);
+      setError(e.message);
+    }
+  }
+
+  async function importDubbingFile(ev) {
+    const inp = ev && ev.target;
+    const file = inp && inp.files && inp.files[0];
+    if (!file) return;
+    const jobId = st.jobId;
+    setError("");
+    try {
+      if (!jobId || !st.script) throw new Error("请先选择片段并载入台词，再导入配音脚本");
+      setHint("读取导入文件…");
+      let data = null;
+      try { data = JSON.parse(await file.text()); } catch (_) { throw new Error("文件不是合法的 JSON"); }
+      setHint("导入配音脚本…");
+      const r = await api("/jobs/" + jobId + "/dubbing/import", {
+        method: "POST",
+        body: JSON.stringify({ export: data, owner: OWNER }),
+      });
+      if (st.jobId !== jobId) return;
+      await loadScript();
+      if (st.jobId !== jobId) return;
+      await showDubbingCompare({ stale: true });
+      const jr = await api("/jobs/" + jobId);
+      if (st.jobId !== jobId) return;
+      st.job = jr.job;
+      renderJob();
+      const ap = (r && r.applied) || {};
+      setHint("配音脚本已导入（" + (ap.sentences || 0) + " 句 / " + (ap.speakers || 0) + " 个角色）", false);
+    } catch (e) {
+      setHint("导入失败", true);
+      setError(e.message);
+    } finally {
+      try { if (inp) inp.value = ""; } catch (_) {}
+    }
+  }
+
+  function dubSyncEnabled() {
+    const el = $("ab-dub-sync");
+    return !!(el && el.checked);
+  }
+
+  let dubSyncGuard = false;
+  function bindDubbingVideoSync() {
+    const vs = [$("ab-dub-video-src"), $("ab-dub-video-out")];
+    if (!vs[0] || !vs[1]) return;
+    // 播放/暂停状态同步是幂等的，不走 dubSyncGuard：否则一次 seek 的防抖窗口
+    // 可能把用户的 play/pause 事件吞掉，导致另一侧一直停着不跟播。
+    const syncState = (from, to) => {
+      if (!dubSyncEnabled()) return; // 默认各自独立点播
+      if (from.paused) {
+        try { to.pause(); } catch (_) {}
+        return;
+      }
+      if (Math.abs((from.currentTime || 0) - (to.currentTime || 0)) > 0.15) {
+        try { to.currentTime = from.currentTime || 0; } catch (_) {}
+      }
+      if (to.paused) {
+        try {
+          const pr = to.play();
+          if (pr && pr.catch) pr.catch(() => {});
+        } catch (_) {}
+      }
+    };
+    vs.forEach((v, i) => {
+      const other = vs[1 - i];
+      if (!v || !other) return;
+      v.addEventListener("play", () => syncState(v, other));
+      v.addEventListener("pause", () => syncState(v, other));
+      v.addEventListener("seeked", () => {
+        if (dubSyncGuard || !dubSyncEnabled()) return;
+        dubSyncGuard = true;
+        try { try { other.currentTime = v.currentTime || 0; } catch (_) {} }
+        finally { setTimeout(() => { dubSyncGuard = false; }, 150); }
+      });
+    });
+    // 播放过程中纠正漂移（> 0.5 s 才拉回，避免频繁 seek）
+    let lastDriftFix = 0;
+    if (vs[0]) {
+      vs[0].addEventListener("timeupdate", () => {
+        if (!dubSyncEnabled()) return;
+        const other = vs[1];
+        if (!other || other.paused || vs[0].paused) return;
+        const now = Date.now();
+        if (now - lastDriftFix < 800) return;
+        const d = Math.abs((vs[0].currentTime || 0) - (other.currentTime || 0));
+        if (d > 0.5 && !dubSyncGuard) {
+          lastDriftFix = now;
+          dubSyncGuard = true;
+          try { other.currentTime = vs[0].currentTime || 0; } catch (_) {}
+          setTimeout(() => { dubSyncGuard = false; }, 150);
+        }
+      });
+    }
+    // 打开「同步播放」时：以正在播放的一侧为准对齐另一侧（都没播则对齐到原片）
+    const syncBox = $("ab-dub-sync");
+    if (syncBox) {
+      syncBox.addEventListener("change", () => {
+        if (!syncBox.checked) return;
+        const a = vs[0];
+        const b = vs[1];
+        const master = !a.paused ? a : (!b.paused ? b : a);
+        const other = master === a ? b : a;
+        try { other.currentTime = master.currentTime || 0; } catch (_) {}
+        if (!master.paused) {
+          try {
+            const pr = other.play();
+            if (pr && pr.catch) pr.catch(() => {});
+          } catch (_) {}
+        }
+      });
+    }
+  }
+
   function bind() {
     const on = (id, evt, fn) => { const el = $(id); if (el) el.addEventListener(evt, fn); };
     on("ab-create-btn", "click", () => { st.autoSynth = false; createJob().catch(() => {}); });
@@ -1216,9 +1867,33 @@
       if (f) { f.value = ""; f.click(); }
     });
     on("ab-import-script-file", "change", importScriptFile);
+    on("ab-import-script-empty-btn", "click", () => {
+      const f = $("ab-import-script-empty-file");
+      if (f) { f.value = ""; f.click(); }
+    });
+    on("ab-import-script-empty-file", "change", importScriptAsJobFile);
     on("ab-merge-btn", "click", mergeJob);
+    on("ab-history-refresh-btn", "click", () => { loadHistory(true); });
+    window.addEventListener("resize", scheduleFitDubbingClipsHeight);
+    const historyBox = $("ab-history-list");
+    if (historyBox) {
+      historyBox.addEventListener("click", (e) => {
+        const t = e.target;
+        if (!t || !t.closest) return;
+        const del = t.closest("[data-history-del]");
+        if (del) { deleteHistoryJob(del.getAttribute("data-history-del") || "").catch(() => {}); return; }
+        const open = t.closest("[data-history-open]");
+        if (!open) return;
+        openHistoryJob(open.getAttribute("data-history-open") || "").catch(() => {});
+      });
+    }
     on("ab-text", "input", () => { syncCharCount(); scheduleEstimate(); });
-    on("ab-scenario", "change", () => { syncControls(); scheduleEstimate(); });
+    on("ab-scenario", "change", () => {
+      syncControls();
+      if (currentScenario() === "dubbing") loadDubbingClips(false);
+      else scheduleEstimate();
+      renderJob();
+    });
     on("ab-granularity", "change", scheduleEstimate);
     on("ab-run-max-chars", "change", scheduleEstimate);
     on("ab-multi-voice", "change", scheduleEstimate);
@@ -1279,6 +1954,8 @@
         ta.dispatchEvent(new Event("input", { bubbles: true }));
         try { ta.focus(); } catch (_) {}
       }
+      const titleEl = $("ab-title");
+      if (titleEl) titleEl.value = DEMO_TITLE[scenario] || "";
     });
     const drop = $("ab-dropzone");
     const fi = $("ab-file");
@@ -1391,6 +2068,153 @@
         if (t && t.getAttribute && t.getAttribute("data-role") === "voice") syncPreviewButtons();
       });
     }
+
+    // ---- 影视配音场景交互 ----
+    on("ab-dub-refresh-btn", "click", () => { loadDubbingClips(true); });
+    on("ab-dub-synth-btn", "click", () => { startDubbingSynth(false); });
+    on("ab-dub-force-btn", "click", () => { startDubbingSynth(true); });
+    on("ab-dub-stop-btn", "click", stopJob);
+    on("ab-dub-clear-btn", "click", clearJob);
+    on("ab-dub-export-btn", "click", exportDubbingScript);
+    on("ab-dub-import-btn", "click", () => {
+      const f = $("ab-dub-import-file");
+      if (f) { f.value = ""; f.click(); }
+    });
+    on("ab-dub-import-file", "change", importDubbingFile);
+    const dubClipsBox = $("ab-dub-clips");
+    if (dubClipsBox) {
+      dubClipsBox.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".ab-dub-clip[data-clip-id]") : null;
+        if (!btn || st.dubbingBusy) return;
+        const cid = btn.getAttribute("data-clip-id") || "";
+        if (!cid) return;
+        st.dubbingBusy = true;
+        createDubbingJob(cid).catch(() => {}).finally(() => { st.dubbingBusy = false; });
+      });
+    }
+    const dubTbody = $("ab-dub-sentences-body");
+    if (dubTbody) {
+      dubTbody.addEventListener("change", (e) => {
+        const sel = e.target && e.target.closest ? e.target.closest("select[data-role]") : null;
+        if (!sel) return;
+        const row = sel.closest("tr.ab-dub-sentence");
+        if (!row) return;
+        const idx = parseInt(row.getAttribute("data-index"), 10);
+        if (!isFinite(idx)) return;
+        const role = sel.getAttribute("data-role") || "";
+        if (role !== "emotion" && role !== "strength" && role !== "voice") return;
+        saveDubbingSentence(idx, sel, role);
+      });
+      dubTbody.addEventListener("change", (e) => {
+        const t = e.target;
+        if (t && t.getAttribute && t.getAttribute("data-role") === "voice") syncPreviewButtons();
+      });
+    }
+    bindDubbingVideoSync();
+  }
+
+  // ---- 历史记录（有声小说 / 播客对谈：已完成任务） ----
+  const HISTORY_SCENARIOS = ["audiobook", "podcast"];
+  const SCENARIO_LABEL = { audiobook: "有声小说", podcast: "播客对谈" };
+
+  function fmtHistoryTime(ts) {
+    const d = new Date((Number(ts) || 0) * 1000);
+    if (isNaN(d.getTime())) return "";
+    const p2 = (n) => String(n).padStart(2, "0");
+    return p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes());
+  }
+
+  function renderHistory() {
+    const box = $("ab-history-list");
+    const empty = $("ab-history-empty");
+    if (!box) return;
+    const sc = currentScenario();
+    const rows = (st.historyJobs || []).filter((j) => j && j.scenario === sc);
+    if (empty) {
+      empty.textContent = st.historyLoaded ? "暂无已完成的任务" : "正在加载历史记录…";
+      empty.classList.toggle("hidden", rows.length > 0);
+    }
+    if (!rows.length) { box.innerHTML = ""; return; }
+    box.innerHTML = rows.map((j) => {
+      const bits = [];
+      if (j.chars) bits.push(j.chars + " 字");
+      if (j.sentences) bits.push(j.sentences + " 句");
+      if (Number(j.duration_sec) > 0) bits.push(fmtClock(j.duration_sec));
+      const when = fmtHistoryTime(j.created);
+      const scLabel = SCENARIO_LABEL[j.scenario] || j.scenario;
+      const title = String(j.title || "").trim();
+      const head = title ? title : (scLabel + " · " + when);
+      const metaBits = (title ? [scLabel, when] : []).concat(bits);
+      const active = j.id === st.jobId ? " is-active" : "";
+      return `<div class="ab-history-item${active}">
+        <button type="button" class="ab-history-open" data-history-open="${esc(j.id)}" title="${esc(head)}">
+          <span class="ab-history-item-main">
+            <span class="ab-history-item-title">${esc(head)}</span>
+            <span class="ab-history-item-meta">${esc(metaBits.filter(Boolean).join(" · ") || j.id)}</span>
+          </span>
+        </button>
+        <button type="button" class="ab-history-del" data-history-del="${esc(j.id)}" title="删除这条历史记录">删除</button>
+      </div>`;
+    }).join("");
+  }
+
+  async function loadHistory(force) {
+    if (st.historyLoaded && !force) { renderHistory(); return; }
+    try {
+      const r = await api("/jobs");
+      st.historyJobs = (r.jobs || []).filter((j) =>
+        j && j.status === "done" && HISTORY_SCENARIOS.includes(j.scenario));
+      st.historyLoaded = true;
+    } catch (_) { /* 拉取失败时保留旧数据 */ }
+    renderHistory();
+  }
+
+  async function openHistoryJob(jobId) {
+    if (!jobId) return;
+    setError("");
+    setHint("加载历史任务…");
+    stopPolling();
+    st.autoSynth = false;
+    try {
+      const r = await api("/jobs/" + encodeURIComponent(jobId));
+      if (!r || !r.job) throw new Error("加载历史任务失败");
+      st.jobId = r.job.id;
+      resetResultCards();
+      st.job = r.job;
+      st.filesLoaded = false;
+      renderJob();
+      renderHistory();
+      await loadScript();
+      if (r.job.status === "done") await loadFiles();
+      setHint("已加载历史任务");
+    } catch (e) {
+      setError(e.message);
+      setHint("加载历史任务失败", true);
+    }
+  }
+
+  async function deleteHistoryJob(jobId) {
+    if (!jobId) return;
+    if (!confirm("确认删除这条历史记录及其已合成音频？")) return;
+    setError("");
+    try {
+      await api("/jobs/" + encodeURIComponent(jobId), { method: "DELETE" });
+    } catch (e) {
+      setError(e.message);
+      setHint("删除历史任务失败", true);
+      return;
+    }
+    if (st.jobId === jobId) {
+      stopPolling();
+      st.autoSynth = false;
+      st.jobId = null;
+      st.job = null;
+      resetResultCards();
+      renderJob();
+    }
+    st.historyJobs = (st.historyJobs || []).filter((j) => j.id !== jobId);
+    renderHistory();
+    setHint("已删除历史任务");
   }
 
   async function init() {

@@ -146,6 +146,9 @@ _DELETED: set = set()
 _RECOVERED = False
 
 
+_LICENSE_NOTE = ("版权提示：Higgs Audio v3 模型采用 boson-higgs-audio-v3-research-and-non-commercial-license（研究与非商业用途许可），仅限研究与非商业用途，禁止商业使用。如需商业授权，请联系 contact@boson.ai；详见 https://huggingface.co/bosonai/higgs-audio-v3-tts-4b/blob/main/LICENSE")
+
+
 def _resource_root() -> Path:
     from app.core.uploads import get_tts_output_root
     return Path(get_tts_output_root()).parent
@@ -2100,11 +2103,31 @@ def _new_job_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
 
 
+TITLE_MAX_CHARS = 60
+
+
+def _clean_title(raw: Any) -> str:
+    """规范化作品标题：折叠空白、去首尾空白、限长。"""
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return s[:TITLE_MAX_CHARS].strip()
+
+
+def _export_script_filename(job: dict) -> str:
+    """导出分析结果的文件名：有标题用「标题-script.json」，否则沿用 job_id 兜底。"""
+    title = _clean_title(job.get("title"))
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" ._")
+    if safe:
+        return "%s-script.json" % safe
+    return "audiobook-script-%s.json" % job.get("id", "")
+
+
 def create_job(payload: dict, owner: str = "") -> dict:
     owner = owner or payload.get("owner") or "default"
     scenario = payload.get("scenario") or "audiobook"
+    if scenario == "dubbing":
+        raise ValueError("影视配音任务请使用 /api/audiobook/dubbing/jobs 创建")
     if scenario not in ("audiobook", "podcast"):
-        raise ValueError("scenario 必须是 audiobook 或 podcast")
+        raise ValueError("scenario 必须是 audiobook 或 podcast（影视配音请用 /dubbing/jobs）")
     text = payload.get("text")
     upload_id = payload.get("upload_id")
     if (not text) and upload_id:
@@ -2124,6 +2147,7 @@ def create_job(payload: dict, owner: str = "") -> dict:
         chapters = [{"idx": 1, "title": "第1部分", "text": text}]
     else:
         chapters = split_chapters(text)
+    title = _clean_title(payload.get("title"))
     job_id = _new_job_id()
     d = _job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
@@ -2133,6 +2157,7 @@ def create_job(payload: dict, owner: str = "") -> dict:
         "created": time.time(),
         "updated": time.time(),
         "owner": owner,
+        "title": title,
         "scenario": scenario,
         "params": params,
         "status": "created",
@@ -2144,7 +2169,7 @@ def create_job(payload: dict, owner: str = "") -> dict:
                      for c in chapters],
         "progress": {"total_runs": 0, "done_runs": 0, "failed_runs": 0, "current": ""},
         "files": [],
-        "license_note": "版权提示：Higgs Audio v3 模型采用 boson-higgs-audio-v3-research-and-non-commercial-license（研究与非商业用途许可），仅限研究与非商业用途，禁止商业使用。如需商业授权，请联系 contact@boson.ai；详见 https://huggingface.co/bosonai/higgs-audio-v3-tts-4b/blob/main/LICENSE",
+        "license_note": _LICENSE_NOTE,
     }
     _save_json(d / "source.json", {"chapters": chapters})
     _save_json(d / "job.json", job)
@@ -2166,16 +2191,31 @@ def list_jobs() -> List[dict]:
         job = _read_json(d / "job.json")
         if not job:
             continue
+        try:
+            rs = job.get("report_summary") or {}
+            ss = job.get("script_summary") or {}
+            dur = float(rs.get("total_duration_sec") or 0.0) if isinstance(rs, dict) else 0.0
+            if dur <= 0:
+                files = [f for f in (job.get("files") or []) if isinstance(f, dict)]
+                chap = [f for f in files if str(f.get("kind") or "chapter") == "chapter"]
+                use = chap or files
+                dur = sum(float(f.get("duration_sec") or 0.0) for f in use) if use else 0.0
+            sentences = int(ss.get("sentences") or 0) if isinstance(ss, dict) else 0
+        except Exception:  # noqa: BLE001
+            dur, sentences = 0.0, 0
         out.append({
             "id": job.get("id"),
             "created": job.get("created"),
             "updated": job.get("updated"),
+            "title": job.get("title") or "",
             "scenario": job.get("scenario"),
             "status": job.get("status"),
             "chars": job.get("chars"),
             "degraded": bool(job.get("degraded")),
             "progress": job.get("progress") or {},
             "error": job.get("error") or "",
+            "duration_sec": round(dur, 2),
+            "sentences": sentences,
         })
     return out
 
@@ -2325,6 +2365,7 @@ def _stop_job_thread(job_id: str) -> None:
 
 def start_analysis(job_id: str) -> dict:
     job = _load_job(job_id)
+    _require_not_dubbing(job, "分析脚本")
     if _thread_alive(job_id):
         raise RuntimeError("任务正在运行中")
     if job.get("status") in ("synthesizing", "merging"):
@@ -2411,6 +2452,7 @@ def update_voices(job_id: str, payload: dict) -> dict:
     if _thread_alive(job_id):
         raise RuntimeError("任务正在运行中，不能修改音色映射")
     job = _load_job(job_id)
+    _require_not_dubbing(job, "修改音色映射")
     if job.get("status") in ("synthesizing", "merging"):
         raise RuntimeError("任务正在合成中，不能修改音色映射")
     script = _read_json(_job_dir(job_id) / "script.json")
@@ -2475,7 +2517,13 @@ def update_voices(job_id: str, payload: dict) -> dict:
 
 SCRIPT_EXPORT_KIND = "audiobook-script"
 SCRIPT_EXPORT_VERSION = 1
-_SCENARIO_LABELS = {"audiobook": "有声书", "podcast": "播客"}
+_SCENARIO_LABELS = {"audiobook": "有声书", "podcast": "播客", "dubbing": "影视配音"}
+
+
+def _require_not_dubbing(job: dict, what: str) -> None:
+    """影视配音任务走 /dubbing 接口，禁走有声书/播客链路。"""
+    if (job or {}).get("scenario") == "dubbing":
+        raise RuntimeError("影视配音任务不支持「%s」，请使用配音场景接口" % what)
 _EXPORT_VOICE_KEYS = ("alts", "profile", "evidence", "score", "reused", "reuse_conflict")
 
 
@@ -2487,6 +2535,7 @@ def _clip_text(s: Any, n: int = 24) -> str:
 def export_script(job_id: str) -> dict:
     """导出分析结果：分句（说话人/文本）、角色映射（音色/默认情绪）、每句情绪/强弱/韵律。"""
     job = _load_job(job_id)
+    _require_not_dubbing(job, "导出分析结果")
     script = _read_json(_job_dir(job_id) / "script.json")
     if not script:
         raise KeyError("脚本尚未生成")
@@ -2526,11 +2575,12 @@ def export_script(job_id: str) -> dict:
         "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "job_id": job_id,
         "scenario": job.get("scenario") or script.get("scenario") or "audiobook",
+        "title": job.get("title") or "",
         "voices": voices_out,
         "cast": script.get("cast") or {},
         "chapters": chapters_out,
     }
-    return {"ok": True, "filename": "audiobook-script-%s.json" % job_id, "export": payload}
+    return {"ok": True, "filename": _export_script_filename(job), "export": payload}
 
 
 def import_script(job_id: str, payload: dict) -> dict:
@@ -2538,6 +2588,7 @@ def import_script(job_id: str, payload: dict) -> dict:
     if _thread_alive(job_id):
         raise RuntimeError("任务正在运行中，不能导入分析结果")
     job = _load_job(job_id)
+    _require_not_dubbing(job, "导入分析结果")
     if job.get("status") in ("analyzing", "synthesizing", "merging"):
         raise RuntimeError("任务正在分析或合成中，不能导入分析结果")
     script = _read_json(_job_dir(job_id) / "script.json")
@@ -2682,6 +2733,165 @@ def import_script(job_id: str, payload: dict) -> dict:
             "script_summary": summary, "voices": voices}
 
 
+def import_script_job(payload: dict, owner: str = "") -> dict:
+    """没有任务时导入「导出分析结果」JSON：直接创建 script_ready 任务（不重新分析）。"""
+    data = payload.get("export") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError("导入内容必须是 JSON 对象")
+    kind = data.get("kind")
+    if kind and kind != SCRIPT_EXPORT_KIND:
+        raise ValueError("不是分析结果文件（kind=%r）" % (kind,))
+    if data.get("version") != SCRIPT_EXPORT_VERSION:
+        raise ValueError("导入文件版本不支持：%r（当前只支持 %d）" % (
+            data.get("version"), SCRIPT_EXPORT_VERSION))
+    scenario = str(data.get("scenario") or payload.get("scenario") or "audiobook")
+    if scenario not in ("audiobook", "podcast"):
+        raise ValueError("导入文件的场景不支持：%r（仅支持有声书 / 播客）" % (scenario,))
+    exp_chapters = data.get("chapters")
+    if not isinstance(exp_chapters, list) or not exp_chapters:
+        raise ValueError("导入文件缺少 chapters")
+    valid = _valid_voice_ids()
+    raw_voices = data.get("voices")
+    if not isinstance(raw_voices, dict) or not raw_voices:
+        raise ValueError("导入文件缺少 voices（角色映射）")
+    voices: Dict[str, dict] = {}
+    for spk, cfg in raw_voices.items():
+        if not isinstance(cfg, dict):
+            raise ValueError("角色 %s 的映射格式不对（应为对象）" % spk)
+        v = cfg.get("voice")
+        if not isinstance(v, str) or v not in valid:
+            raise ValueError("角色 %s 的音色无效：%r" % (spk, v))
+        e = cfg.get("emotion")
+        if e is not None and e != "" and e not in EMOTIONS:
+            raise ValueError("角色 %s 的默认情绪无效：%r" % (spk, e))
+        rec: Dict[str, Any] = {"voice": v, "emotion": e if e in EMOTIONS else DEFAULT_EMOTION}
+        for key in _EXPORT_VOICE_KEYS:
+            if key in cfg:
+                rec[key] = cfg[key]
+        if not rec.get("source"):
+            rec["source"] = "imported"
+        voices[str(spk)] = rec
+    script_chapters: List[dict] = []
+    speakers: List[str] = []
+    seen_idx = set()
+    total_sents = 0
+    for pos, ech in enumerate(exp_chapters):
+        if not isinstance(ech, dict):
+            raise ValueError("第 %d 个章节格式不对" % (pos + 1))
+        raw_idx = ech.get("idx")
+        try:
+            idx = int(raw_idx) if raw_idx is not None else (pos + 1)
+        except (TypeError, ValueError):
+            raise ValueError("第 %d 个章节的 idx 不合法：%r" % (pos + 1, raw_idx))
+        if idx <= 0:
+            raise ValueError("第 %d 个章节的 idx 不合法：%r" % (pos + 1, raw_idx))
+        if idx in seen_idx:
+            raise ValueError("章节 idx 重复：%d" % idx)
+        seen_idx.add(idx)
+        esents = ech.get("sentences")
+        if not isinstance(esents, list) or not esents:
+            raise ValueError("第 %d 章缺少 sentences 或没有句子" % idx)
+        sents: List[dict] = []
+        for k, es in enumerate(esents):
+            if not isinstance(es, dict):
+                raise ValueError("第 %d 章第 %d 句格式不对" % (idx, k + 1))
+            text = str(es.get("text") or "")
+            if not text.strip():
+                raise ValueError("第 %d 章第 %d 句文本为空" % (idx, k + 1))
+            emo = es.get("emotion")
+            if emo not in EMOTIONS:
+                raise ValueError("第 %d 章第 %d 句情绪无效：%r" % (idx, k + 1, emo))
+            stv = es.get("strength")
+            stv = str(stv).strip().lower() if isinstance(stv, str) else ""
+            if stv and stv not in STRENGTH_CHOICES:
+                raise ValueError("第 %d 章第 %d 句强弱无效：%r" % (idx, k + 1, es.get("strength")))
+            exp = es.get("expressive")
+            exp = str(exp).strip() if isinstance(exp, str) else ""
+            if exp and exp not in ("none",) + EXPRESSIVE_TAGS:
+                raise ValueError("第 %d 章第 %d 句强弱档无效：%r" % (idx, k + 1, es.get("expressive")))
+            pros = es.get("prosody")
+            if pros is None:
+                pros = []
+            if not isinstance(pros, list):
+                raise ValueError("第 %d 章第 %d 句 prosody 必须是数组" % (idx, k + 1))
+            bad_pros = [x for x in pros if x not in SENTENCE_PROSODIES]
+            if bad_pros:
+                raise ValueError("第 %d 章第 %d 句韵律标签无效：%s" % (
+                    idx, k + 1, "、".join(map(str, bad_pros))))
+            spk = es.get("speaker")
+            if not isinstance(spk, str) or not spk:
+                raise ValueError("第 %d 章第 %d 句缺少 speaker" % (idx, k + 1))
+            if spk not in voices:
+                raise ValueError("第 %d 章第 %d 句的说话人 %s 不在角色映射里" % (idx, k + 1, spk))
+            sent: Dict[str, Any] = {
+                "i": len(sents), "speaker": spk, "text": text, "emotion": emo,
+                "prosody": list(pros)[:2], "voice": voices[spk]["voice"],
+            }
+            if stv:
+                sent["strength"] = stv
+            if exp:
+                sent["expressive"] = exp
+            sents.append(sent)
+            if spk not in speakers:
+                speakers.append(spk)
+        total_sents += len(sents)
+        script_chapters.append({"idx": idx, "title": str(ech.get("title") or ""), "sentences": sents})
+    script: Dict[str, Any] = {
+        "version": 1,
+        "scenario": scenario,
+        "mode": "imported",
+        "chapters": script_chapters,
+        "voices": voices,
+        "speakers": speakers,
+        "cast": data.get("cast") if isinstance(data.get("cast"), dict) else {},
+    }
+    if scenario == "podcast":
+        actual_chars = sum(len(s["text"]) for ch in script_chapters for s in ch["sentences"])
+        script["target"] = {
+            "minutes": 0,
+            "actual_chars": actual_chars,
+            "actual_minutes": round(actual_chars / 250.0, 1),
+        }
+    params = _normalize_params(payload)
+    title = _clean_title(payload.get("title")) or _clean_title(data.get("title"))
+    job_id = _new_job_id()
+    d = _job_dir(job_id)
+    d.mkdir(parents=True, exist_ok=True)
+    summary = _script_summary(script)
+    chapters_meta = []
+    source_chapters = []
+    for ch in script_chapters:
+        ctext = "".join(s["text"] for s in ch["sentences"])
+        chapters_meta.append({"idx": ch["idx"], "title": ch["title"], "chars": len(ctext)})
+        source_chapters.append({"idx": ch["idx"], "title": ch["title"], "text": ctext})
+    job = {
+        "id": job_id,
+        "created": time.time(),
+        "updated": time.time(),
+        "owner": owner or payload.get("owner") or "default",
+        "title": title,
+        "scenario": scenario,
+        "params": params,
+        "status": "script_ready",
+        "error": "",
+        "degraded": False,
+        "degrade_reason": "",
+        "chars": summary.get("chars", 0),
+        "chapters": chapters_meta,
+        "progress": {"total_runs": 0, "done_runs": 0, "failed_runs": 0, "current": ""},
+        "files": [],
+        "report_summary": {},
+        "script_summary": summary,
+        "license_note": _LICENSE_NOTE,
+    }
+    _save_json(d / "source.json", {"chapters": source_chapters})
+    _save_json(d / "script.json", script)
+    _save_json(d / "job.json", job)
+    return {"ok": True, "job": _job_public(job),
+            "applied": {"chapters": len(script_chapters), "sentences": total_sents,
+                        "speakers": len(voices)}}
+
+
 def _clear_checkpoints(job_id: str) -> None:
     d = _job_dir(job_id)
     shutil.rmtree(d / "pcm", ignore_errors=True)
@@ -2762,6 +2972,7 @@ def _update_sentence_field(job_id: str, chapter_idx: int, sent_i: int, field: st
     if _thread_alive(job_id):
         raise RuntimeError("任务正在运行中，不能修改句子%s" % label)
     job = _load_job(job_id)
+    _require_not_dubbing(job, "修改句子%s" % label)
     if job.get("status") in ("analyzing", "synthesizing", "merging"):
         raise RuntimeError("任务正在分析或合成中，不能修改句子%s" % label)
     val = str(value or "").strip()
@@ -3285,6 +3496,7 @@ def _run_npz_path(job_id: str, ch_idx: int, run_idx: int) -> Path:
 
 def start_synthesis(job_id: str, owner: str = "") -> dict:
     job = _load_job(job_id)
+    _require_not_dubbing(job, "有声书合成")
     if owner and job.get("owner") and owner != job.get("owner"):
         raise PermissionError("只有任务创建者可以开始/停止该任务")
     if _thread_alive(job_id):
@@ -3310,6 +3522,7 @@ def start_synthesis(job_id: str, owner: str = "") -> dict:
 
 def merge_job(job_id: str) -> dict:
     job = _load_job(job_id)
+    _require_not_dubbing(job, "合并整本")
     if _thread_alive(job_id):
         raise RuntimeError("任务正在运行中")
     script = _read_json(_job_dir(job_id) / "script.json")
@@ -3662,7 +3875,7 @@ def _encode_all(job_id: str, script: dict, plan, failed: List[dict],
         "degraded": bool(script.get("degraded")),
         "degrade_reason": script.get("degrade_reason") or "",
         "failed_runs": failed,
-        "license_note": "版权提示：Higgs Audio v3 模型采用 boson-higgs-audio-v3-research-and-non-commercial-license（研究与非商业用途许可），仅限研究与非商业用途，禁止商业使用。如需商业授权，请联系 contact@boson.ai；详见 https://huggingface.co/bosonai/higgs-audio-v3-tts-4b/blob/main/LICENSE",
+        "license_note": _LICENSE_NOTE,
     }
 
 

@@ -1,0 +1,47 @@
+{
+  "kind": "dubbing-script",
+  "version": 1,
+  "clip_id": "clip01",
+  "title": "片段标题（示例模板，本文件以 _ 开头不会被片单列出）",
+  "source": {
+    "work": "作品名",
+    "year": 1994,
+    "origin": "录屏（内部演示）",
+    "platform": "平台名",
+    "timecode": "00:12:31–00:14:02",
+    "recorded_at": "2026-12-25",
+    "license": "内部演示，不对外分发",
+    "voice_consent": "配音音色为自制/授权干声克隆，非原片演员声音"
+  },
+  "video": {
+    "file": "video.mp4",
+    "duration_sec": 92.4,
+    "fps": 25,
+    "width": 1280,
+    "height": 720
+  },
+  "speakers": [
+    {
+      "id": "A",
+      "name": "角色名",
+      "gender": "男",
+      "age_group": "中年",
+      "voice": "dub_male_01"
+    }
+  ],
+  "sentences": [
+    {
+      "i": 0,
+      "speaker": "A",
+      "text": "台词原文（逐字校对；时间戳单调、不重叠、不越界）",
+      "start": 3.21,
+      "end": 5.86,
+      "emotion": "anger",
+      "strength": "strong",
+      "prosody": [
+        "speed_fast"
+      ]
+    }
+  ],
+  "_note": "复制为 <clip_id>.json 后修改；原片与封面放板端 /userdata/assets/audiobook/dubbing/<clip_id>/{video.mp4,poster.jpg}，不进 git。校验脚本：scripts/verify_audiobook_dubbing.py"
+}

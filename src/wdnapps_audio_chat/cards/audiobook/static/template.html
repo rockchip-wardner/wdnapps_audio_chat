@@ -47,14 +47,38 @@
                       <span class="ab-scenario-name">播客对谈</span>
                       <span class="ab-scenario-desc">按标识分配主持人与嘉宾</span>
                     </button>
+                    <button type="button" class="ab-scenario-card" data-scenario="dubbing" aria-pressed="false">
+                      <span class="ab-scenario-ico">
+                        <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="13" rx="2"/><path d="M10 8.5v5l4.2-2.5z"/><path d="M3 20.5h18"/></svg>
+                      </span>
+                      <span class="ab-scenario-name">影视配音</span>
+                      <span class="ab-scenario-desc">预编排台词 · 原片对比</span>
+                    </button>
                   </div>
                   <select id="ab-scenario" class="ab-sr" aria-label="场景">
                     <option value="audiobook" selected>有声小说</option>
                     <option value="podcast">播客对谈</option>
+                    <option value="dubbing">影视配音</option>
                   </select>
                 </div>
 
-                <div class="ab-section">
+                <div class="ab-section" data-scope="dubbing">
+                  <div class="ab-label-row">
+                    <span class="ab-label">片段片单</span>
+                    <button type="button" class="ab-link-btn" id="ab-dub-refresh-btn">刷新片单</button>
+                  </div>
+                  <div class="ab-dub-clips" id="ab-dub-clips" role="group" aria-label="影视配音片段片单"></div>
+                  <div class="ab-hint" id="ab-dub-clips-empty">正在加载片单…</div>
+                </div>
+
+                <div class="ab-section" data-non-dubbing>
+                  <label class="ab-field ab-field-wide" for="ab-title">
+                    <span class="ab-field-label">标题</span>
+                    <input type="text" id="ab-title" class="ab-input" maxlength="60" autocomplete="off" />
+                  </label>
+                </div>
+
+                <div class="ab-section" data-non-dubbing>
                   <div class="ab-label-row">
                     <span class="ab-label">正文</span>
                     <span class="ab-char-count" id="ab-char-count">0 字</span>
@@ -80,14 +104,18 @@
                   </div>
                   <div class="ab-input-foot">
                     <span class="ab-file-name" id="ab-file-name"></span>
-                    <button type="button" class="ab-link-btn" id="ab-demo-btn">
-                      <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M18.5 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>
-                      载入演示文本
-                    </button>
+                    <div class="ab-input-foot-actions">
+                      <button type="button" class="ab-link-btn hidden" id="ab-import-script-empty-btn" title="没有任务时，导入「导出分析结果」生成的 JSON，按其中分句直接创建任务">导入分句 JSON</button>
+                      <button type="button" class="ab-link-btn" id="ab-demo-btn">
+                        <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M18.5 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>
+                        载入演示文本
+                      </button>
+                    </div>
+                    <input type="file" id="ab-import-script-empty-file" class="ab-sr" accept=".json,application/json" aria-label="选择分句 JSON 文件" />
                   </div>
                 </div>
 
-                <div class="ab-section">
+                <div class="ab-section" data-non-dubbing>
                   <div class="ab-label">基础参数</div>
                   <div class="ab-fields">
                     <div class="ab-field" data-scope="audiobook">
@@ -149,7 +177,7 @@
                   </div>
                 </div>
 
-                <details class="ab-advanced" id="ab-advanced">
+                <details class="ab-advanced" id="ab-advanced" data-non-dubbing>
                   <summary>
                     <span class="ab-adv-title">高级设置</span>
                     <span class="ab-adv-desc">表现力 · 合成粒度 · 单请求字数</span>
@@ -179,23 +207,22 @@
                   </div>
                 </details>
 
-                <div class="ab-estimate-bar">
-                  <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>
-                  <span id="ab-estimate">预估：—</span>
+              </div>
+            </section>
+
+            <section class="ab-card" data-non-dubbing>
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+                  </span>
+                  <h3>历史记录</h3>
                 </div>
-                <div class="ab-actions">
-                  <button type="button" class="ab-btn ab-btn-primary" id="ab-create-btn">
-                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
-                    创建任务并分析脚本
-                  </button>
-                  <button type="button" class="ab-btn ab-btn-accent" id="ab-synth-btn" disabled>
-                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
-                    开始合成
-                  </button>
-                  <button type="button" class="ab-btn ab-btn-ghost" id="ab-stop-btn" disabled><span class="ab-stop-ico" aria-hidden="true"></span>停止</button>
-                  <button type="button" class="ab-btn ab-btn-ghost ab-btn-danger" id="ab-clear-btn" disabled>清空任务</button>
-                </div>
-                <div class="ab-hint-line" id="ab-hint">就绪</div>
+                <button type="button" class="ab-link-btn" id="ab-history-refresh-btn">刷新</button>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-history-list" id="ab-history-list"></div>
+                <div class="ab-hint" id="ab-history-empty">正在加载历史记录…</div>
               </div>
             </section>
           </div>
@@ -220,6 +247,34 @@
                 <div class="ab-progress-text" id="ab-progress-text">尚未创建任务</div>
                 <div class="ab-banner ab-banner-warn hidden" id="ab-degrade-banner"></div>
                 <div class="ab-error hidden" id="ab-error-line"></div>
+                <div class="ab-job-actions">
+                  <div class="ab-estimate-bar" data-non-dubbing>
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>
+                    <span id="ab-estimate">预估：—</span>
+                  </div>
+                  <div class="ab-actions" data-non-dubbing>
+                    <button type="button" class="ab-btn ab-btn-primary" id="ab-create-btn">
+                      <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
+                      创建任务并分析脚本
+                    </button>
+                    <button type="button" class="ab-btn ab-btn-accent" id="ab-synth-btn" disabled>
+                      <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+                      开始合成
+                    </button>
+                    <button type="button" class="ab-btn ab-btn-ghost" id="ab-stop-btn" disabled><span class="ab-stop-ico" aria-hidden="true"></span>停止</button>
+                    <button type="button" class="ab-btn ab-btn-ghost ab-btn-danger" id="ab-clear-btn" disabled>清空任务</button>
+                  </div>
+                  <div class="ab-actions" data-scope="dubbing">
+                    <button type="button" class="ab-btn ab-btn-accent" id="ab-dub-synth-btn" disabled>
+                      <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+                      一键合成配音
+                    </button>
+                    <button type="button" class="ab-btn ab-btn-ghost" id="ab-dub-force-btn" disabled>强制重新合成</button>
+                    <button type="button" class="ab-btn ab-btn-ghost" id="ab-dub-stop-btn" disabled><span class="ab-stop-ico" aria-hidden="true"></span>停止</button>
+                    <button type="button" class="ab-btn ab-btn-ghost ab-btn-danger" id="ab-dub-clear-btn" disabled>清空任务</button>
+                  </div>
+                  <div class="ab-hint-line" id="ab-hint">就绪</div>
+                </div>
               </div>
             </section>
 
@@ -235,6 +290,66 @@
                 <span class="ab-empty-step"><span class="ab-step-num">3</span>开始合成，在线试听与下载</span>
               </div>
             </div>
+
+            <section class="ab-card hidden" id="ab-dub-result-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17l4-5 4 3 4-7 4 4"/><path d="M4 20h16"/></svg>
+                  </span>
+                  <h3>原片 vs 成品对比</h3>
+                </div>
+                <div class="ab-card-actions">
+                  <label class="ab-switch" title="打开后两侧同时播放 / 暂停 / 进度对齐；关闭时两侧各自独立点播">
+                    <input type="checkbox" id="ab-dub-sync" />
+                    <span class="ab-switch-track"><span class="ab-switch-thumb"></span></span>
+                    <span class="ab-switch-text">同步播放</span>
+                  </label>
+                  <span class="ab-stat-chip is-warm" id="ab-dub-cache-badge">内部演示</span>
+                </div>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-dub-compare">
+                  <div class="ab-dub-video-col">
+                    <div class="ab-dub-video-label">原片（原声）</div>
+                    <video id="ab-dub-video-src" controls preload="metadata" playsinline></video>
+                  </div>
+                  <div class="ab-dub-video-col">
+                    <div class="ab-dub-video-label">成品（配音）</div>
+                    <video id="ab-dub-video-out" controls preload="metadata" playsinline></video>
+                    <div class="ab-dub-out-empty hidden" id="ab-dub-out-empty">该片段尚未预合成成品：点「一键合成配音」生成后即可对比。</div>
+                  </div>
+                </div>
+                <div class="ab-dub-warnings" id="ab-dub-warnings"></div>
+              </div>
+            </section>
+
+            <section class="ab-card hidden" id="ab-dub-clip-card">
+              <div class="ab-card-head">
+                <div class="ab-card-title">
+                  <span class="ab-card-icon">
+                    <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="13" rx="2"/><path d="M10 8.5v5l4.2-2.5z"/><path d="M3 20.5h18"/></svg>
+                  </span>
+                  <h3>台词与配音设置</h3>
+                </div>
+                <div class="ab-card-actions">
+                  <button type="button" class="ab-btn ab-btn-mini" id="ab-dub-export-btn" title="把台词、时间戳、情绪与音色导出为 dubbing-script JSON">导出配音脚本</button>
+                  <button type="button" class="ab-btn ab-btn-mini" id="ab-dub-import-btn" title="从 dubbing-script JSON 导入（文本/时间戳须一致，只改情绪/强弱/音色）">导入配音脚本</button>
+                  <input type="file" id="ab-dub-import-file" class="ab-sr" accept=".json,application/json" aria-label="选择配音脚本 JSON 文件" />
+                </div>
+              </div>
+              <div class="ab-card-body">
+                <div class="ab-hint" id="ab-dub-clip-meta"></div>
+                <div class="ab-stat-chips" id="ab-dub-clip-stats"></div>
+                <div class="ab-table-wrap ab-dub-table-wrap">
+                  <table class="ab-table ab-dub-table">
+                    <thead><tr><th>#</th><th>时间</th><th>角色</th><th>台词</th><th>情绪</th><th>强弱</th><th>音色</th><th>试听</th></tr></thead>
+                    <tbody id="ab-dub-sentences-body"></tbody>
+                  </table>
+                </div>
+                <div class="ab-hint">改情绪 / 强弱 / 音色立即保存，只重做受影响的那一句；文本与时间戳由预置脚本锁定（要改文本请改 preset 或重新导入）。</div>
+              </div>
+            </section>
 
             <section class="ab-card hidden" id="ab-script-card">
               <div class="ab-card-head">

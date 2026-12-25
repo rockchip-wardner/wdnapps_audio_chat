@@ -1,0 +1,264 @@
+{
+  "kind": "dubbing-script",
+  "version": 1,
+  "clip_id": "huozhe",
+  "title": "《活着》家珍：有庆，娘对不起你",
+  "source": {
+    "work": "活着",
+    "year": 1994,
+    "origin": "B 站公开视频下载（内部演示）",
+    "platform": "bilibili",
+    "url": "https://www.bilibili.com/video/BV18t411m7h3",
+    "uploader": "特約評論員記者",
+    "timecode": "04:10–05:43（原片时间）",
+    "recorded_at": "2026-12-24",
+    "license": "内部演示 · 版权素材，禁止外传",
+    "voice_consent": "配音音色取自本片原声该角色对白片段的克隆（内部演示，禁止外传）"
+  },
+  "video": {
+    "file": "video.mp4",
+    "duration_sec": 92.5,
+    "fps": 24,
+    "width": 852,
+    "height": 480
+  },
+  "speakers": [
+    {
+      "id": "jiazhen",
+      "name": "家珍",
+      "gender": "女",
+      "age_group": "中年",
+      "voice": "huozhe_jiazhen"
+    }
+  ],
+  "sentences": [
+    {
+      "i": 0,
+      "speaker": "jiazhen",
+      "text": "有庆，",
+      "start": 2.1,
+      "end": 2.8,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 1,
+      "speaker": "jiazhen",
+      "text": "娘上回给你带的饺子，",
+      "start": 5.14,
+      "end": 6.8,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 2,
+      "speaker": "jiazhen",
+      "text": "你都没顾得上吃。",
+      "start": 7.66,
+      "end": 8.95,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 3,
+      "speaker": "jiazhen",
+      "text": "这回娘又给你煮了新的饺子，",
+      "start": 10.8,
+      "end": 12.7,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 4,
+      "speaker": "jiazhen",
+      "text": "还是二十个。",
+      "start": 15.1,
+      "end": 16.15,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 5,
+      "speaker": "jiazhen",
+      "text": "有庆吃了二十个饺子，就吃饱了。",
+      "start": 17.6,
+      "end": 20.3,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 6,
+      "speaker": "jiazhen",
+      "text": "有庆吃饱了，",
+      "start": 21.85,
+      "end": 22.95,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 7,
+      "speaker": "jiazhen",
+      "text": "就好好睡，",
+      "start": 24.25,
+      "end": 25.2,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 8,
+      "speaker": "jiazhen",
+      "text": "踏实睡。",
+      "start": 27.15,
+      "end": 28.0,
+      "emotion": "sadness",
+      "strength": "weak"
+    },
+    {
+      "i": 9,
+      "speaker": "jiazhen",
+      "text": "你从小到大就没睡过一个好觉。",
+      "start": 30.0,
+      "end": 33.15,
+      "emotion": "sadness",
+      "strength": "normal",
+      "prosody": [
+        "speed_slow"
+      ]
+    },
+    {
+      "i": 10,
+      "speaker": "jiazhen",
+      "text": "现在你就踏实睡吧。",
+      "start": 38.15,
+      "end": 39.9,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 11,
+      "speaker": "jiazhen",
+      "text": "娘天天都来看你。",
+      "start": 43.6,
+      "end": 45.1,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 12,
+      "speaker": "jiazhen",
+      "text": "有庆，娘对不起你。",
+      "start": 52.5,
+      "end": 54.95,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 13,
+      "speaker": "jiazhen",
+      "text": "娘不该让你去学校，",
+      "start": 58.05,
+      "end": 59.85,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 14,
+      "speaker": "jiazhen",
+      "text": "娘应该把你爹拦住，",
+      "start": 62.55,
+      "end": 64.3,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 15,
+      "speaker": "jiazhen",
+      "text": "不该让你去学校，",
+      "start": 65.2,
+      "end": 66.65,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 16,
+      "speaker": "jiazhen",
+      "text": "娘应该把你爹拦住，",
+      "start": 67.35,
+      "end": 69.2,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 17,
+      "speaker": "jiazhen",
+      "text": "不该让你去学校。",
+      "start": 69.35,
+      "end": 71.2,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 18,
+      "speaker": "jiazhen",
+      "text": "都是娘不好。",
+      "start": 72.85,
+      "end": 74.2,
+      "emotion": "sadness",
+      "strength": "strong",
+      "prosody": [
+        "expressive_low"
+      ]
+    },
+    {
+      "i": 19,
+      "speaker": "jiazhen",
+      "text": "娘要是把你爹拦住就好了，",
+      "start": 78.8,
+      "end": 81.1,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 20,
+      "speaker": "jiazhen",
+      "text": "不该让你去学校，",
+      "start": 83.35,
+      "end": 85.1,
+      "emotion": "sadness",
+      "strength": "strong"
+    },
+    {
+      "i": 21,
+      "speaker": "jiazhen",
+      "text": "有庆，",
+      "start": 85.2,
+      "end": 85.7,
+      "emotion": "sadness",
+      "strength": "normal"
+    },
+    {
+      "i": 22,
+      "speaker": "jiazhen",
+      "text": "有庆啊，",
+      "start": 89.2,
+      "end": 89.65,
+      "emotion": "sadness",
+      "strength": "weak",
+      "prosody": [
+        "speed_slow"
+      ]
+    },
+    {
+      "i": 23,
+      "speaker": "jiazhen",
+      "text": "有庆。",
+      "start": 90.5,
+      "end": 91.15,
+      "emotion": "sadness",
+      "strength": "weak",
+      "prosody": [
+        "speed_slow"
+      ]
+    }
+  ]
+}

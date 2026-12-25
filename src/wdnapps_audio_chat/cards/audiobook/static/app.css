@@ -193,6 +193,7 @@
 #page-audiobook .ab-drop-ico { width: 26px; height: 26px; color: var(--ab-muted-2); }
 #page-audiobook .ab-drop-title { font-size: 13px; font-weight: 600; color: var(--ab-ink-2); }
 #page-audiobook .ab-input-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 24px; }
+#page-audiobook .ab-input-foot-actions { display: flex; align-items: center; gap: 12px; }
 #page-audiobook .ab-file-name { font-size: 12px; color: var(--ab-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #page-audiobook .ab-link-btn {
   display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
@@ -307,6 +308,7 @@
   display: inline-block; width: 8px; height: 8px; border-radius: 1.5px;
   background: currentColor;
 }
+#page-audiobook .ab-job-actions { display: flex; flex-direction: column; gap: 10px; }
 #page-audiobook .ab-actions {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
 }
@@ -579,7 +581,6 @@
 @media (max-width: 720px) {
   #page-audiobook .ab-fields,
   #page-audiobook .ab-fields-adv { grid-template-columns: minmax(0, 1fr); }
-  #page-audiobook .ab-scenario-cards { grid-template-columns: minmax(0, 1fr); }
   #page-audiobook .ab-actions { grid-template-columns: minmax(0, 1fr); }
   #page-audiobook .ab-file-row { flex-direction: column; align-items: flex-start; }
   #page-audiobook .ab-card-head { flex-wrap: wrap; }
@@ -594,3 +595,119 @@
   #page-audiobook .ab-switch-thumb,
   #page-audiobook .ab-adv-chev { transition: none; }
 }
+
+/* ---- 影视配音（第三场景） ---- */
+#page-audiobook .ab-scenario-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#page-audiobook .ab-dub-clips {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+#page-audiobook .ab-dub-clips:empty { display: none; }
+#page-audiobook .ab-dub-clip {
+  display: flex; align-items: stretch; gap: 10px; width: 100%; padding: 8px;
+  border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; cursor: pointer;
+  text-align: left; font: inherit;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+#page-audiobook .ab-dub-clip:hover { border-color: #93c5fd; background: #f8fafc; }
+#page-audiobook .ab-dub-clip.is-active {
+  border-color: var(--ab-accent); background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, .12);
+}
+#page-audiobook .ab-dub-poster {
+  width: 96px; height: 54px; flex: 0 0 auto; border-radius: 8px;
+  object-fit: cover; background: #e2e8f0;
+}
+#page-audiobook .ab-dub-poster-ph {
+  display: flex; align-items: center; justify-content: center;
+  font-size: 20px; font-weight: 700; color: #64748b;
+}
+#page-audiobook .ab-dub-clip-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+#page-audiobook .ab-dub-clip-title {
+  font-size: 13.5px; font-weight: 600; color: var(--ab-ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#page-audiobook .ab-dub-clip-meta { font-size: 12px; color: #64748b; }
+#page-audiobook .ab-dub-clip-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+#page-audiobook .ab-dub-badge {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: #f1f5f9; color: #475569;
+}
+#page-audiobook .ab-dub-badge.is-ok { background: #dcfce7; color: #166534; }
+#page-audiobook .ab-dub-badge.is-warn { background: #fef3c7; color: #92400e; }
+#page-audiobook .ab-dub-table-wrap { overflow-x: auto; }
+#page-audiobook .ab-dub-table { min-width: 760px; }
+#page-audiobook .ab-dub-col-idx { width: 34px; color: #64748b; }
+#page-audiobook .ab-dub-col-time {
+  width: 96px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  font-size: 12px; color: #475569;
+}
+#page-audiobook .ab-dub-col-spk { width: 64px; white-space: nowrap; }
+#page-audiobook .ab-dub-col-text { min-width: 180px; line-height: 1.6; }
+#page-audiobook .ab-dub-sel { max-width: 132px; }
+#page-audiobook .ab-dub-sentence.is-done td:first-child { box-shadow: inset 3px 0 0 #22c55e; }
+#page-audiobook .ab-dub-sentence.is-reused { background: #f0fdf4; }
+#page-audiobook .ab-dub-sentence.is-drift { background: #fffbeb; }
+#page-audiobook .ab-dub-sentence.is-failed { background: #fef2f2; }
+#page-audiobook .ab-dub-compare {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px; margin-top: 10px;
+}
+#page-audiobook .ab-dub-video-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#page-audiobook .ab-dub-video-label { font-size: 12px; font-weight: 600; color: #475569; }
+#page-audiobook .ab-dub-video-col video {
+  width: 100%; aspect-ratio: 16 / 9; background: #0f172a;
+  border-radius: 10px; outline: none;
+}
+#page-audiobook .ab-dub-warnings { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+#page-audiobook .ab-dub-warnings .ab-banner { margin: 0; }
+#page-audiobook .ab-dub-out-empty {
+  padding: 14px 12px; border-radius: 10px; background: #f8fafc;
+  border: 1px dashed #cbd5e1; color: #64748b; font-size: 12.5px; line-height: 1.6;
+}
+@media (max-width: 1180px) {
+  #page-audiobook .ab-scenario-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  #page-audiobook .ab-scenario-cards { grid-template-columns: minmax(0, 1fr); }
+  #page-audiobook .ab-dub-compare { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 历史记录（有声小说 / 播客对谈） */
+#page-audiobook .ab-history-list {
+  display: flex; flex-direction: column; gap: 8px;
+  max-height: 280px; overflow-y: auto; padding-right: 2px;
+}
+#page-audiobook .ab-history-list:empty { display: none; }
+#page-audiobook .ab-history-item {
+  display: flex; align-items: stretch; gap: 4px; width: 100%; padding: 4px 6px 4px 4px;
+  border: 1px solid #e2e8f0; border-radius: 10px; background: #fff;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+#page-audiobook .ab-history-item:hover { border-color: #93c5fd; background: #f8fafc; }
+#page-audiobook .ab-history-item.is-active {
+  border-color: var(--ab-accent); background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, .12);
+}
+#page-audiobook .ab-history-open {
+  display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0;
+  padding: 4px 6px; border: 0; border-radius: 8px; background: transparent;
+  text-align: left; font: inherit; cursor: pointer;
+}
+#page-audiobook .ab-history-open:hover { background: #eef2ff; }
+#page-audiobook .ab-history-open:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(37, 99, 235, .2); }
+#page-audiobook .ab-history-item-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+#page-audiobook .ab-history-item-title {
+  font-size: 13px; font-weight: 600; color: var(--ab-ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#page-audiobook .ab-history-item-meta {
+  font-size: 12px; color: #64748b;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#page-audiobook .ab-history-del {
+  flex: 0 0 auto; align-self: center; padding: 4px 8px; border-radius: 6px;
+  border: 1px solid #fecaca; background: #fff; color: #b91c1c;
+  font-family: inherit; font-size: 12px; cursor: pointer;
+}
+#page-audiobook .ab-history-del:hover { background: #fef2f2; border-color: #fca5a5; }
