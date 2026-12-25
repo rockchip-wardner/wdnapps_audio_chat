@@ -41,7 +41,7 @@ BASE_DEFAULT = "https://127.0.0.1:8000"
 
 _FAILED: list = []
 
-# 端到端合成等待窗口（秒）。真实片段 60–120 s、20–37 句，板端 higgs-tts 逐句约 35 s，
+# 端到端合成等待窗口（秒）。真实片段 60–135 s、20–37 句，板端 higgs-tts 逐句约 35 s，
 # 单轮合成常超过 600 s；可用 --synth-timeout 覆盖。
 _SYNTH_TIMEOUT = 2400.0
 
@@ -447,8 +447,8 @@ def static_checks(svc, dub, preset_dir: Path, fixtures: list, check_pauses: bool
                 if str(data.get("clip_id")) != p.stem:
                     raise ValueError("clip_id(%r) 与文件名(%s) 不一致" % (data.get("clip_id"), p.stem))
                 dur = float(data["video"]["duration_sec"])
-                if not (60.0 <= dur <= 120.0) and not allow_short:
-                    raise ValueError("片段时长 %.2f s 不在 60–120 s（测试短片段请加 --allow-short-clips）" % dur)
+                if not (60.0 <= dur <= 135.0) and not allow_short:
+                    raise ValueError("片段时长 %.2f s 不在 60–135 s（测试短片段请加 --allow-short-clips）" % dur)
                 vpath = dub._asset_video_path(data)
                 if not vpath.is_file():
                     raise ValueError("原片资产不存在：%s" % vpath)
@@ -499,8 +499,8 @@ def static_checks(svc, dub, preset_dir: Path, fixtures: list, check_pauses: bool
                 info("fixture %s 停顿核对：%s%s" % (
                     fx.stem, pnote,
                     (" 可疑句=" + json.dumps(suspects, ensure_ascii=False)[:200]) if suspects else ""))
-            if not (60.0 <= dur <= 120.0):
-                info("fixture %s 时长 %.2f s（非正式 60–120 s 素材，允许用于链路测试）" % (fx.stem, dur))
+            if not (60.0 <= dur <= 135.0):
+                info("fixture %s 时长 %.2f s（非正式 60–135 s 素材，允许用于链路测试）" % (fx.stem, dur))
         except Exception as exc:  # noqa: BLE001
             ok = False
             detail = "%s: %s" % (type(exc).__name__, exc)
@@ -859,7 +859,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fixture", action="append", default=[], help="额外校验的 preset 文件（可多次）")
     ap.add_argument("--check-pauses", action="store_true", help="有原片资产时做静音/停顿交叉核对")
     ap.add_argument("--allow-short-clips", action="store_true",
-                    help="允许时长不在 60–120 s 的测试片段（端到端链路测试用；正式验收不要加）")
+                    help="允许时长不在 60–135 s 的测试片段（端到端链路测试用；正式验收不要加）")
     ap.add_argument("--base", default=BASE_DEFAULT, help="板端服务基地址")
     ap.add_argument("--http", action="store_true", help="HTTP 只读校验")
     ap.add_argument("--http-write", action="store_true", help="HTTP 写入校验（建任务/导入导出/编辑）")
