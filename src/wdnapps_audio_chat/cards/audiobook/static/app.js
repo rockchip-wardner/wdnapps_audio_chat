@@ -1408,7 +1408,7 @@
     if (!clips.length) {
       box.innerHTML = "";
       if (empty) {
-        empty.textContent = "暂无可选片段：请把预置脚本放到 cards/audiobook/presets/dubbing/，并用 scripts/prepare_dubbing_clip.py 放置原片";
+        empty.textContent = "暂无可选片段：请导入配音资产包（scripts/import_dubbing_assets.py），或用 scripts/prepare_dubbing_clip.py 放置原片与预置脚本";
         empty.classList.remove("hidden");
       }
       return;

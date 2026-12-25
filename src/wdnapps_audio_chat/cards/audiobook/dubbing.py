@@ -49,7 +49,6 @@ COPYRIGHT_NOTICE = "内部演示 · 版权素材，禁止外传"
 TRIM_THRESH_DB = -45.0
 TRIM_MARGIN_MS = 25
 
-_PRESETS_DIR = Path(__file__).resolve().parent / "presets" / "dubbing"
 _QWEN_DIR = Path(__file__).resolve().parent.parent / "qwen3_asr"
 
 _DUB_LOCK = threading.RLock()
@@ -188,13 +187,19 @@ def _render_copy_video(source: Path, out_path: Path, *,
 # 路径
 # --------------------------------------------------------------------------- #
 def _dubbing_root() -> Path:
-    root = svc._resource_root() / "audiobook" / "dubbing"
+    """板端配音资产根（原片 / 封面 / 预合成缓存 / 预置脚本）。
+
+    默认在宿主的资源根下；``AB_DUBBING_ASSETS`` 可整体改位置（沙箱测试用）。
+    """
+    root = Path(os.environ.get("AB_DUBBING_ASSETS")
+                or (svc._resource_root() / "audiobook" / "dubbing"))
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
 def presets_dir() -> Path:
-    return _PRESETS_DIR
+    """预置脚本目录：随资产包投递到板端资产目录，**不进 git**。"""
+    return _dubbing_root() / "presets"
 
 
 def _clip_dir(clip_id: str) -> Path:
@@ -695,7 +700,7 @@ def _clip_public(preset: dict) -> dict:
 
 
 def _hidden_clips() -> set:
-    """``presets/dubbing/_hidden.json`` 里标记为「已下线」的 clip_id 集合。
+    """资产目录 ``presets/_hidden.json`` 里标记为「已下线」的 clip_id 集合。
 
     下线只影响片单：preset 与原片保留，``get_clip`` / ``/video`` / ``/dubbed`` 仍可按
     clip_id 访问，历史任务页面不受影响。文件缺失或格式非法时视为空集合。
@@ -716,7 +721,7 @@ def _hidden_clips() -> set:
 
 
 def list_clips() -> List[dict]:
-    """片单：扫描 presets/dubbing/*.json（``_*.json`` 为模板/配置跳过；非法预设跳过并告警）。"""
+    """片单：扫描资产目录 ``presets/*.json``（``_*.json`` 为配置跳过；非法预设跳过并告警）。"""
     out: List[dict] = []
     root = presets_dir()
     if not root.is_dir():

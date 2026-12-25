@@ -15,7 +15,7 @@
 2. 把原片复制到 ``<assets>/<clip_id>/video.mp4``（默认
    ``/userdata/assets/audiobook/dubbing``，属主 root ⇒ 需 ``sudo -n`` 或先建好目录）；
 3. 可选复制封面到 ``<assets>/<clip_id>/poster.jpg``；
-4. 在 ``presets/dubbing/<clip_id>.json`` 生成**骨架**（speakers/sentences 待人工补齐）。
+4. 在资产目录 ``presets/<clip_id>.json`` 生成**骨架**（speakers/sentences 待人工补齐）。
 
 ⚠️ 素材红线：只放未加技术措施的片源，仅限内部演示、成品不外传；每段 1–2 分钟；
 原片/封面只进板端资产目录，不进 git。
@@ -31,10 +31,9 @@ import sys
 import time
 from pathlib import Path
 
-_PRESET_DIR_DEFAULT = (Path(__file__).resolve().parent.parent / "src" / "wdnapps_audio_chat"
-                       / "cards" / "audiobook" / "presets" / "dubbing")
 _ASSETS_DIR_DEFAULT = Path(os.environ.get("AB_DUBBING_ASSETS")
                            or "/userdata/assets/audiobook/dubbing")
+_PRESET_DIR_DEFAULT = _ASSETS_DIR_DEFAULT / "presets"
 CLIP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -104,7 +103,8 @@ def main(argv=None) -> int:
     ap.add_argument("--voice-consent", default="配音音色为自制/授权干声克隆，非原片演员声音",
                     help="配音音色来源与授权说明")
     ap.add_argument("--poster", default="", help="可选：封面图路径（jpg/png）")
-    ap.add_argument("--preset-dir", default=str(_PRESET_DIR_DEFAULT), help="preset 输出目录")
+    ap.add_argument("--preset-dir", default=str(_PRESET_DIR_DEFAULT),
+                    help="preset 输出目录（默认资产目录下的 presets/）")
     ap.add_argument("--assets-dir", default=str(_ASSETS_DIR_DEFAULT), help="板端原片资产根目录")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的原片/封面/preset")
     args = ap.parse_args(argv)

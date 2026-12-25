@@ -433,7 +433,7 @@ def static_checks(svc, dub, preset_dir: Path, fixtures: list, check_pauses: bool
     if preset_dir.is_dir():
         files = sorted(p for p in preset_dir.glob("*.json") if not p.name.startswith("_"))
     if not files:
-        info("尚未放置正式 preset（0 份；素材到位后补齐 10 份再跑本脚本）")
+        info("尚未放置正式 preset（0 份；请先导入资产包 scripts/import_dubbing_assets.py）")
     else:
         ok_all = True
         for p in files:
@@ -855,7 +855,7 @@ def main(argv=None) -> int:
     global _SYNTH_TIMEOUT
     ap = argparse.ArgumentParser(description="影视配音场景校验")
     ap.add_argument("--host-root", default=_HOST_ROOT_DEFAULT)
-    ap.add_argument("--presets", default="", help="preset 目录（默认卡片 presets/dubbing）")
+    ap.add_argument("--presets", default="", help="preset 目录（默认资产目录下的 presets/）")
     ap.add_argument("--fixture", action="append", default=[], help="额外校验的 preset 文件（可多次）")
     ap.add_argument("--check-pauses", action="store_true", help="有原片资产时做静音/停顿交叉核对")
     ap.add_argument("--allow-short-clips", action="store_true",
