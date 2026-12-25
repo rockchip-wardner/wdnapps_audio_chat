@@ -89,6 +89,8 @@
   font-size: 12px; font-weight: 600; color: var(--ab-ink-2); letter-spacing: .01em;
 }
 #page-audiobook .ab-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#page-audiobook .ab-dub-head-actions { display: inline-flex; align-items: center; gap: 12px; }
+#page-audiobook #ab-dub-upload-status.danger { color: #dc2626; }
 #page-audiobook .ab-char-count { font-size: 12px; color: var(--ab-muted); font-variant-numeric: tabular-nums; }
 #page-audiobook .ab-fields {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px;
@@ -202,6 +204,7 @@
   border-radius: 6px;
 }
 #page-audiobook .ab-link-btn:hover { text-decoration: underline; }
+#page-audiobook .ab-link-btn:disabled { opacity: .5; cursor: default; text-decoration: none; }
 #page-audiobook .ab-link-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(37, 99, 235, .2); }
 #page-audiobook .ab-link-btn .ab-ico { width: 14px; height: 14px; }
 

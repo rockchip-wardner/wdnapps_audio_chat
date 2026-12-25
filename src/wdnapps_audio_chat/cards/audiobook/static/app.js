@@ -1408,7 +1408,7 @@
     if (!clips.length) {
       box.innerHTML = "";
       if (empty) {
-        empty.textContent = "暂无可选片段：请导入配音资产包（scripts/import_dubbing_assets.py），或用 scripts/prepare_dubbing_clip.py 放置原片与预置脚本";
+        empty.textContent = "暂无可选片段：点上方「上传素材」导入配音资产包（audiobook-dubbing-assets-*.tar），或用 scripts/prepare_dubbing_clip.py 放置原片与预置脚本";
         empty.classList.remove("hidden");
       }
       return;
@@ -1432,6 +1432,78 @@
       </button>`;
     }).join("");
     scheduleFitDubbingClipsHeight();
+  }
+
+  // ---- 上传离线资产包（audiobook-dubbing-assets-*.tar）----
+  // 请求体就是 tar 本身，用 XHR 而不是 fetch：需要上传进度，且不把 200 MB 读进内存。
+  function setUploadStatus(text, danger) {
+    const el = $("ab-dub-upload-status");
+    if (!el) return;
+    if (!text) { el.textContent = ""; el.classList.add("hidden"); return; }
+    el.textContent = text;
+    el.classList.remove("hidden");
+    el.classList.toggle("danger", !!danger);
+  }
+  function uploadBundle(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", API + "/dubbing/assets/import", true);
+      xhr.setRequestHeader("Content-Type", "application/x-tar");
+      xhr.upload.onprogress = (ev) => { if (ev.lengthComputable && onProgress) onProgress(ev.loaded, ev.total); };
+      xhr.onload = () => {
+        let body = null;
+        try { body = JSON.parse(xhr.responseText); } catch (_) { body = null; }
+        if (xhr.status >= 200 && xhr.status < 300) { resolve(body || {}); return; }
+        const msg = (body && (body.detail || body.error)) || ("HTTP " + xhr.status);
+        reject(new Error(typeof msg === "string" ? msg : JSON.stringify(msg)));
+      };
+      xhr.onerror = () => reject(new Error("上传中断（网络或服务异常）"));
+      xhr.send(file);
+    });
+  }
+  let _dubUploading = false;
+  async function uploadDubbingAssets(ev) {
+    const inp = ev && ev.target;
+    const file = inp && inp.files && inp.files[0];
+    if (!file) return;
+    if (!/\.tar$/i.test(file.name)) {
+      setUploadStatus("请选择离线资产包 audiobook-dubbing-assets-*.tar", true);
+      try { if (inp) inp.value = ""; } catch (_) {}
+      return;
+    }
+    if (_dubUploading) return;
+    const btn = $("ab-dub-upload-btn");
+    const mb = (n) => (Number(n || 0) / 1048576).toFixed(1);
+    _dubUploading = true;
+    if (btn) btn.disabled = true;
+    setError("");
+    try {
+      setUploadStatus("正在上传 " + file.name + "（0.0 / " + mb(file.size) + " MB）…");
+      const r = await uploadBundle(file, (loaded, total) => {
+        if (total && loaded >= total) {
+          setUploadStatus("上传完成，服务器正在校验并导入素材…");
+        } else {
+          const pct = total ? Math.floor(loaded * 100 / total) : 0;
+          setUploadStatus("正在上传 " + file.name + "（" + pct + "%，" + mb(loaded) + " / " + mb(total) + " MB）…");
+        }
+      });
+      const c = (r && r.counts) || {};
+      const parts = [];
+      if (c.clips != null) parts.push("片段 " + c.clips + " 个");
+      if (c.added != null) parts.push("新增 " + c.added);
+      if (c.updated != null) parts.push("更新 " + c.updated);
+      if (c.unchanged != null) parts.push("未变 " + c.unchanged);
+      if (c.rekeyed) parts.push("预合成缓存按当前签名落盘 " + c.rekeyed);
+      const msg = "素材导入完成" + (parts.length ? "：" + parts.join("，") : "");
+      setUploadStatus(c.failed ? msg + "，失败 " + c.failed : msg, !!c.failed);
+      await loadDubbingClips(true);
+    } catch (e) {
+      setUploadStatus("素材导入失败：" + e.message, true);
+    } finally {
+      _dubUploading = false;
+      if (btn) btn.disabled = false;
+      try { if (inp) inp.value = ""; } catch (_) {}
+    }
   }
 
   async function createDubbingJob(clipId) {
@@ -2071,6 +2143,11 @@
 
     // ---- 影视配音场景交互 ----
     on("ab-dub-refresh-btn", "click", () => { loadDubbingClips(true); });
+    on("ab-dub-upload-btn", "click", () => {
+      const f = $("ab-dub-upload-file");
+      if (f) { f.value = ""; f.click(); }
+    });
+    on("ab-dub-upload-file", "change", uploadDubbingAssets);
     on("ab-dub-synth-btn", "click", () => { startDubbingSynth(false); });
     on("ab-dub-force-btn", "click", () => { startDubbingSynth(true); });
     on("ab-dub-stop-btn", "click", stopJob);

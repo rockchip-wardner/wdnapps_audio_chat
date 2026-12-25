@@ -1,10 +1,16 @@
 """有声书 / 播客 / 影视配音 REST API（挂载在 ``/api/audiobook``）。"""
 from __future__ import annotations
 
+import asyncio
+import os
 import re
+import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -441,5 +447,89 @@ async def post_dubbing_import(job_id: str, payload: ScriptImportPayload) -> dict
 async def post_dubbing_sentence(job_id: str, payload: DubbingSentencePayload) -> dict:
     try:
         return svc_dub.update_sentence(job_id, payload.model_dump())
+    except Exception as exc:  # noqa: BLE001
+        raise _http_err(exc) from exc
+
+
+# ---- 离线资产包：上传 tar → 逐文件校验 sha256 → 导入板端资产目录 ----
+#: 上传体积上限（防止误传大文件把磁盘撑爆）。
+_ASSET_UPLOAD_MAX = 4 * 1024 * 1024 * 1024
+
+
+def _parse_import_summary(text: str) -> dict:
+    out: dict = {}
+    m = re.search(r"资产包版本 (\S+)：片段 (\d+) 个，文件 (\d+) 个", text)
+    if m:
+        out.update(version=m.group(1), clips=int(m.group(2)), files=int(m.group(3)))
+    m = re.search(r"新增 (\d+) / 更新 (\d+) / 未变 (\d+) / 失败 (\d+)", text)
+    if m:
+        out.update(added=int(m.group(1)), updated=int(m.group(2)),
+                   unchanged=int(m.group(3)), failed=int(m.group(4)))
+    m = re.search(r"预合成缓存按当前签名落盘 (\d+) 个", text)
+    if m:
+        out.update(rekeyed=int(m.group(1)))
+    return out
+
+
+async def _import_dubbing_assets(request: Request) -> dict:
+    """把请求体（tar）流式落到资产目录同分区的 ``bundles/``，再调导入脚本。"""
+    if svc_dub._DUB_ACTIVE:
+        raise RuntimeError("有配音任务正在合成，请等它结束后再导入素材")
+    root = svc_dub._dubbing_root()
+    bundles = root.parent / "bundles"
+    bundles.mkdir(parents=True, exist_ok=True)
+    tmp = bundles / (".upload-%d-%s.tar" % (os.getpid(), time.strftime("%Y%m%d-%H%M%S")))
+
+    declared = request.headers.get("content-length") or ""
+    if declared.isdigit() and int(declared) > _ASSET_UPLOAD_MAX:
+        raise ValueError("资产包太大（%.1f MB），上限 %.0f MB"
+                         % (int(declared) / 1048576.0, _ASSET_UPLOAD_MAX / 1048576.0))
+    size = 0
+    try:
+        with tmp.open("wb") as fh:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > _ASSET_UPLOAD_MAX:
+                    raise ValueError("资产包太大（超过 %.0f MB）" % (_ASSET_UPLOAD_MAX / 1048576.0))
+                fh.write(chunk)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if size <= 0:
+        tmp.unlink(missing_ok=True)
+        raise ValueError("请求体为空：请上传 audiobook-dubbing-assets-*.tar")
+
+    script = Path(__file__).resolve().parents[4] / "scripts" / "import_dubbing_assets.py"
+    if not script.is_file():
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("导入脚本不存在：%s" % script)
+
+    def _run():
+        # 不传 --chown：服务以 root 运行，导入的文件与 jobs / 合成缓存一样是 root 属主。
+        return subprocess.run(
+            [sys.executable, "-B", str(script), "--bundle", str(tmp), "--root", str(root)],
+            capture_output=True, text=True, timeout=3600)
+
+    proc = await asyncio.to_thread(_run)
+    text = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    tail = "\n".join(text.splitlines()[-12:])
+    if proc.returncode != 0:
+        raise RuntimeError("导入失败（退出码 %s），上传的包保留在 %s：\n%s"
+                           % (proc.returncode, tmp, tail))
+    tmp.unlink(missing_ok=True)
+    return {"ok": True, "root": str(root), "bytes": size,
+            "counts": _parse_import_summary(text), "output": tail}
+
+
+@router.post("/dubbing/assets/import")
+async def post_dubbing_assets_import(request: Request) -> dict:
+    """上传离线资产包（tar）并导入板端资产目录。
+
+    请求体就是 tar 本身（``application/x-tar``），不走 multipart：边收边落盘，
+    不占 ``/tmp``。导入由 ``scripts/import_dubbing_assets.py`` 逐文件校验 sha256
+    后原子替换；成功即删除上传的临时包，失败则保留便于排查。
+    """
+    try:
+        return await _import_dubbing_assets(request)
     except Exception as exc:  # noqa: BLE001
         raise _http_err(exc) from exc

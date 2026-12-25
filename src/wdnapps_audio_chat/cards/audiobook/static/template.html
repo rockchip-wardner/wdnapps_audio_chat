@@ -65,10 +65,15 @@
                 <div class="ab-section" data-scope="dubbing">
                   <div class="ab-label-row">
                     <span class="ab-label">片段片单</span>
-                    <button type="button" class="ab-link-btn" id="ab-dub-refresh-btn">刷新片单</button>
+                    <span class="ab-dub-head-actions">
+                      <button type="button" class="ab-link-btn" id="ab-dub-upload-btn" title="上传离线资产包 audiobook-dubbing-assets-*.tar，导入演示片段">上传素材</button>
+                      <button type="button" class="ab-link-btn" id="ab-dub-refresh-btn">刷新片单</button>
+                    </span>
+                    <input type="file" id="ab-dub-upload-file" class="hidden" accept=".tar,application/x-tar" />
                   </div>
                   <div class="ab-dub-clips" id="ab-dub-clips" role="group" aria-label="影视配音片段片单"></div>
                   <div class="ab-hint" id="ab-dub-clips-empty">正在加载片单…</div>
+                  <div class="ab-hint hidden" id="ab-dub-upload-status"></div>
                 </div>
 
                 <div class="ab-section" data-non-dubbing>
