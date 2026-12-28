@@ -118,7 +118,7 @@
   // 默认音色回落（与后端 _fallback_default_voice / _host_fallback 对齐）：
   // 避开 exclude、优先异性（且 pool!==false）；再退回首个可用音色。
   function pickDefaultVoice(exclude) {
-    const all = st.voices.filter((v) => v && v.id);
+    const all = visibleVoices();
     if (!all.length) return "";
     const ex = exclude || "";
     const usable = all.filter((v) => v.id !== ex);
@@ -134,11 +134,44 @@
     return hit2.id;
   }
 
+  // 当前场景可选的音色：影视配音预置引用的克隆音色只给配音用，
+  // 有声小说 / 播客对谈不暴露（后端在 /voices 上标 dubbing_only）。
+  function visibleVoices() {
+    const list = (st.voices || []).filter((v) => v && v.id);
+    if (currentScenario() === "dubbing") return list;
+    return list.filter((v) => !v.dubbing_only);
+  }
+
   function voiceOptions() {
-    return st.voices.map((v) => ({
+    return visibleVoices().map((v) => ({
       id: v.id, label: v.label || v.id,
       group: v.group || "", preview: v.preview || "",
     }));
+  }
+
+  // 音色下拉：当前场景不可用的音色（配音专用 / 已删除）保留成禁用的当前项，
+  // 免得保存时把任务里已有的音色悄悄换成下拉第一项。
+  function voiceSelectHtml(selected) {
+    const sel = selected || "";
+    if (sel && !visibleVoices().some((v) => v.id === sel)) {
+      const hidden = (st.voices || []).some((v) => v && v.id === sel);
+      const label = (hidden ? "配音专用音色 " : "已删除音色 ") + sel;
+      return `<option value="${esc(sel)}" disabled selected>${esc(label)}</option>`
+        + groupedOptionsHtml(voiceOptions(), "");
+    }
+    return groupedOptionsHtml(voiceOptions(), sel);
+  }
+
+  // 场景切换后重填三个音色下拉：配音专用音色在有声小说 / 播客对谈里要隐藏。
+  let _voiceFillScenario = "";
+  function refillVoiceSelectsIfScenarioChanged() {
+    const sc = currentScenario();
+    if (sc === _voiceFillScenario) return;
+    _voiceFillScenario = sc;
+    ["ab-narrator-voice", "ab-host-a-voice", "ab-host-b-voice"].forEach((id) => {
+      const el = $(id);
+      if (el) fillSelect(id, voiceOptions(), el.value || "");
+    });
   }
 
   function voicePreviewUrl(voiceId) {
@@ -313,6 +346,7 @@
       loadDubbingClipsOnce();
       scheduleFitDubbingClipsHeight();
     }
+    refillVoiceSelectsIfScenarioChanged();
     // 右侧结果卡片按当前场景 + 已载入任务显隐：切走场景后不残留上一场景的卡片
     const isDub = scenario === "dubbing";
     const showDubCards = isDub && isDubbingJob(st.job) && !!st.script;
@@ -757,10 +791,7 @@
       };
       const rows = Object.keys(voices).map((spk) => {
         const cfg = voices[spk] || {};
-        const known = st.voices.some((v) => v.id === cfg.voice);
-        const vOpts = (!known && cfg.voice)
-          ? `<option value="${esc(cfg.voice)}" disabled selected>已删除音色 ${esc(cfg.voice)}</option>` + groupedOptionsHtml(voiceOptions(), "")
-          : groupedOptionsHtml(voiceOptions(), cfg.voice);
+        const vOpts = voiceSelectHtml(cfg.voice);
         const eOpts = emotionOptions().map((e) =>
           `<option value="${esc(e.id)}"${e.id === cfg.emotion ? " selected" : ""}>${esc(e.label)}</option>`).join("");
         return `<tr data-speaker="${esc(spk)}">
@@ -1388,10 +1419,24 @@
     const contentH = box.scrollHeight;
     const doc = document.documentElement;
     const boxBottomDoc = rect.bottom + window.scrollY;
-    // 仅页面超出一屏时才扣列表下方占位，否则 scrollHeight 被视口垫高会出现假滚动条。
-    const bottomOverhead = doc.scrollHeight > window.innerHeight + 1
-      ? Math.max(0, doc.scrollHeight - boxBottomDoc) : 0;
-    const avail = Math.floor(window.innerHeight - top - bottomOverhead - 8);
+    // 列表下方还占多少 = 左栏里列表之后的内容 + 两栏之下的整页内容。
+    // 不能直接用「整页 scrollHeight − 列表底」：载入任务后右栏（任务面板）会变高，
+    // 那部分会被算进列表下方，片单跟着缩水（实测 317px → 240px）。
+    const col = box.closest(".ab-col-left");
+    const right = document.querySelector(".ab-col-right");
+    const colBottomDoc = col ? col.getBoundingClientRect().bottom + window.scrollY : boxBottomDoc;
+    const wsBottomDoc = Math.max(colBottomDoc,
+      right ? right.getBoundingClientRect().bottom + window.scrollY : 0);
+    // 页面不超一屏时 scrollHeight 被视口垫高，这部分不算（否则会出现假滚动条）。
+    // scrollHeight 是向上取整的整数，直接减带小数的 wsBottomDoc 会让 pageBelow 随右栏高度
+    // 抖动不到 1px（实测 90.125 → 90.484，片单 317px → 316px），所以先把工作区下沿取整。
+    const pageBelow = doc.scrollHeight > window.innerHeight + 1
+      ? Math.max(0, doc.scrollHeight - Math.ceil(wsBottomDoc)) : 0;
+    let below = Math.max(0, colBottomDoc - boxBottomDoc) + pageBelow;
+    // 上传状态行是临时提示，不让它改变片单高度。
+    const up = $("ab-dub-upload-status");
+    if (up && up.getClientRects().length) below = Math.max(0, below - up.getBoundingClientRect().height);
+    const avail = Math.floor(window.innerHeight - top - below - 8);
     box.style.maxHeight = Math.max(240, Math.min(contentH, avail)) + "px";
   }
   function scheduleFitDubbingClipsHeight() {
@@ -1654,10 +1699,7 @@
         const emo = x.emotion || "contemplation";
         const stg = String(x.strength || "").toLowerCase();
         const voice = x.voice || "";
-        const known = st.voices.some((v) => v.id === voice);
-        const vOpts = (!known && voice)
-          ? `<option value="${esc(voice)}" disabled selected>已删除音色 ${esc(voice)}</option>` + groupedOptionsHtml(voiceOptions(), "")
-          : groupedOptionsHtml(voiceOptions(), voice);
+        const vOpts = voiceSelectHtml(voice);
         const emoOpts = emotionOptions().map((e) =>
           `<option value="${esc(e.id)}"${e.id === emo ? " selected" : ""}>${esc(e.label)}</option>`).join("");
         const stgOpts = [["", "默认"], ["strong", "强"], ["normal", "正常"], ["weak", "弱"]].map((it) =>

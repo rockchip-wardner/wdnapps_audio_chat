@@ -327,8 +327,9 @@ const TTS = {
   _voiceListForMode(voices) {
     const list = voices || [];
     if (this._isHiggsMode()) {
+      // dubbing_only：影视配音预置引用的克隆音色，只给配音用，这里不暴露。
       return (this._higgsVoices || [])
-        .filter((v) => v.kind === "clone" && v.status === "ready");
+        .filter((v) => v.kind === "clone" && v.status === "ready" && !v.dubbing_only);
     }
     return list;
   },

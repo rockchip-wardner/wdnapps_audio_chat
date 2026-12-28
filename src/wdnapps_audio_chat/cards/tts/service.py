@@ -1965,6 +1965,18 @@ def _user_voice_entries() -> list:
     return [{"id": n, "kind": "user", "dialect": ""} for n in names]
 
 
+def _dubbing_only_voice_ids() -> set:
+    """影视配音预置引用的音色：只给配音用，语音生成的音色选择里不暴露。
+
+    读不到（有声书卡不在 / 预置目录缺失）就返回空集合 —— 宁可多显示，不误藏。
+    """
+    try:
+        from wdnapps_audio_chat.cards.audiobook import dubbing as _dub
+        return set(_dub.dubbing_voice_ids() or ())
+    except Exception:                      # noqa: BLE001
+        return set()
+
+
 def higgs_voice_catalog() -> dict:
     """Higgs 音色清单（读盘，不依赖 worker）。
 
@@ -1975,6 +1987,7 @@ def higgs_voice_catalog() -> dict:
     root = _higgs_clone_dir()
     if root is None:
         return {"voices": [], "dir": ""}
+    dub_only = _dubbing_only_voice_ids()
     voices = []
     try:
         paths = sorted(root.glob("*.json"))
@@ -2002,6 +2015,7 @@ def higgs_voice_catalog() -> dict:
             "id": vid,
             "kind": "clone",
             "status": "ready",
+            "dubbing_only": vid in dub_only,
             "label": str(meta.get("label") or vid),
             "group": str(meta.get("group") or HIGGS_USER_GROUP),
             "gender": str(meta.get("gender") or ""),

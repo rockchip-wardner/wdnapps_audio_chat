@@ -720,6 +720,36 @@ def _hidden_clips() -> set:
     return {str(x).strip() for x in data if str(x).strip()}
 
 
+def dubbing_voice_ids() -> set:
+    """预置里引用到的音色 id（角色音色 + 逐句音色）。
+
+    这些克隆音色是给影视配音用的：有声小说 / 播客对谈 / 语音生成的音色选择里不暴露
+    （``/voices`` 按这个集合标 ``dubbing_only``）。读不到预置就返回空集合 —— 宁可多显示，
+    不误藏。
+    """
+    out: set = set()
+    root = presets_dir()
+    if not root.is_dir():
+        return out
+    for p in sorted(root.glob("*.json")):
+        if p.name.startswith("_"):
+            continue
+        try:
+            data = svc._read_json(p)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("dubbing: 读取 %s 失败: %s", p.name, exc)
+            continue
+        if not isinstance(data, dict):
+            continue
+        for group in ("speakers", "sentences"):
+            for it in data.get(group) or []:
+                if isinstance(it, dict):
+                    vid = str(it.get("voice") or "").strip()
+                    if vid:
+                        out.add(vid)
+    return out
+
+
 def list_clips() -> List[dict]:
     """片单：扫描资产目录 ``presets/*.json``（``_*.json`` 为配置跳过；非法预设跳过并告警）。"""
     out: List[dict] = []

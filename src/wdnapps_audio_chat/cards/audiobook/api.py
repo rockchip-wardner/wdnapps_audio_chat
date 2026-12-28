@@ -131,7 +131,15 @@ async def get_info() -> dict:
 
 @router.get("/voices")
 async def get_voices() -> dict:
-    return {"voices": svc.list_voices()}
+    voices = svc.list_voices()
+    try:
+        dub_only = svc_dub.dubbing_voice_ids()
+    except Exception:  # noqa: BLE001  读不到预置就不标，前端照旧全显示
+        dub_only = set()
+    for v in voices:
+        if isinstance(v, dict) and v.get("id") in dub_only:
+            v["dubbing_only"] = True
+    return {"voices": voices}
 
 
 @router.get("/voices/{voice_id}/preview")
