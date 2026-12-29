@@ -513,20 +513,25 @@ def list_voices(local_only: bool = False) -> List[Dict[str, Any]]:
         if not isinstance(meta, dict):
             meta = {}
         label = str(meta.get("label") or "").strip()
-        out.append({
+        is_synced_pack = str(meta.get("origin") or "") == "pack"
+        tags = meta.get("tags")
+        entry = {
             "id": vid,
-            "label": label or ("克隆:" + vid),
-            "kind": "clone",
-            "group": CLONE_VOICE_GROUP,
+            "label": label or (vid if is_synced_pack else ("克隆:" + vid)),
+            "kind": "pack" if is_synced_pack else "clone",
+            "group": str(meta.get("group") or "扩展音色") if is_synced_pack else CLONE_VOICE_GROUP,
             "gender": str(meta.get("gender") or ""),
             "age": str(meta.get("age") or ""),
-            "accent": "",
-            "tags": [],
+            "accent": str(meta.get("accent") or "") if is_synced_pack else "",
+            "tags": [str(t) for t in tags] if (is_synced_pack and isinstance(tags, list)) else [],
             "preview": (VOICE_PREVIEW_API % vid) if safe else "",
-        })
+        }
+        if is_synced_pack:
+            entry["pool"] = bool(meta.get("pool", True))
+        out.append(entry)
     if local_only:
         return out
-    seen = {str(v.get("id") or "") for v in out}
+    by_id = {str(v.get("id") or ""): v for v in out}
     for base in _peer_higgs_base_urls():
         try:
             from app.core.compute.cluster import get_cluster_manager
@@ -539,11 +544,17 @@ def list_voices(local_only: bool = False) -> List[Dict[str, Any]]:
                 if not isinstance(pv, dict):
                     continue
                 vid = str(pv.get("id") or "").strip()
-                if not vid or vid in seen:
+                if not vid:
                     continue
-                seen.add(vid)
+                if vid in by_id:
+                    cur = by_id[vid]
+                    for fk in ("profile", "f0_med", "pool"):
+                        if cur.get(fk) is None and pv.get(fk) is not None:
+                            cur[fk] = pv[fk]
+                    continue
                 item = dict(pv)
                 item["remote_voice"] = True
+                by_id[vid] = item
                 out.append(item)
         except Exception:  # noqa: BLE001
             continue
@@ -3782,7 +3793,13 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
         report = _encode_all(job_id, script, plan, failed, synth_started)
         _save_json(_job_dir(job_id) / "report.json", report)
         files = _list_files(job_id)
-        _update_job(job_id, status="done", error="",
+        all_failed = bool(total > 0 and done == 0 and failed)
+        err_msg = (
+            "合成失败（%d/%d 个片段失败）：%s"
+            % (len(failed), total, str(failed[0].get("error") or "未知错误").strip())
+            if all_failed else ""
+        )
+        _update_job(job_id, status="failed" if all_failed else "done", error=err_msg,
                     progress={"total_runs": total, "done_runs": done,
                               "failed_runs": len(failed), "current": ""},
                     files=files, report_summary=_report_summary(report))
@@ -3815,9 +3832,14 @@ def _merge_worker(job_id: str, stop_event: threading.Event) -> None:
         if _is_deleted(job_id):
             return
         _save_json(_job_dir(job_id) / "report.json", report)
-        _update_job(job_id, status="done", error="",
-                    files=_list_files(job_id),
-                    report_summary=_report_summary(report))
+        files = _list_files(job_id)
+        merge_failed = bool(not files and failed)
+        err_msg = (
+            "合并失败（无可用音频）：%s" % str(failed[0].get("error") or "未知错误").strip()
+            if merge_failed else ""
+        )
+        _update_job(job_id, status="failed" if merge_failed else "done", error=err_msg,
+                    files=files, report_summary=_report_summary(report))
     except Exception as exc:  # noqa: BLE001
         _LOG.exception("audiobook merge failed: %s", job_id)
         _update_job(job_id, status="failed",

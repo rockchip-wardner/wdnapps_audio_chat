@@ -1530,7 +1530,7 @@ class TtsSession:
                                or higgs_default_voice())
                         if not _hv:
                             raise RuntimeError("Higgs 音色注册表为空（请先安装音色包）")
-                        _hp = higgs_voice_ref_path(_hv)
+                        _hp = higgs_voice_ref_path(_hv) or ensure_higgs_voice_local(_hv)
                         if _hp is None:
                             raise RuntimeError(f"Higgs 参考音色不可用: {_hv!r}")
                         kwargs["ref_wav"] = str(_hp)
@@ -1914,16 +1914,13 @@ def higgs_voice_ref_path(voice_id: str):
         return None
 
 
-def higgs_voice_meta(voice_id_or_name: str) -> dict:
-    """Higgs 音色元数据：读注册表同名 ``.json``。
+_HIGGS_SYNC_LOCK = threading.Lock()
 
-    返回字段：``ref_seconds`` / ``source`` / ``created`` / ``ref_text``（存在才带）。
-    文件缺失或坏 json 一律返回 ``{}``（合成时走默认值）。
-    """
+
+def higgs_voice_full_meta(voice_id_or_name: str) -> dict:
+    """读取 Higgs 音色完整元数据 JSON。"""
     vid = str(voice_id_or_name or "").strip()
-    if not vid:
-        return {}
-    if not _valid_higgs_clone_name(vid):
+    if not vid or not _valid_higgs_clone_name(vid):
         return {}
     root = _higgs_clone_dir()
     if root is None:
@@ -1934,15 +1931,110 @@ def higgs_voice_meta(voice_id_or_name: str) -> dict:
             return {}
         import json as _json
         meta = _json.loads(p.read_text(encoding="utf-8"))
+        return dict(meta) if isinstance(meta, dict) else {}
     except Exception:                          # noqa: BLE001
         return {}
-    if not isinstance(meta, dict):
-        return {}
-    out = {}
-    for k in ("ref_seconds", "source", "created", "ref_text"):
-        if k in meta:
-            out[k] = meta[k]
-    return out
+
+
+def _peer_voice_base_urls() -> List[str]:
+    """局域网在线节点 URL（含 Higgs 优先）。"""
+    higgs_urls: List[str] = []
+    other_urls: List[str] = []
+    try:
+        from app.core.compute.cluster import get_cluster_manager
+        cm = get_cluster_manager()
+        for peer in cm.list_peer_snapshots():
+            if not peer.get("online"):
+                continue
+            base = cm.get_peer_base_url(str(peer.get("node_id") or ""))
+            if not base:
+                continue
+            has_higgs = any(
+                "higgs" in str(x.get("model_id") or "").lower()
+                for x in (peer.get("instances") or []) + (peer.get("services") or [])
+            )
+            bucket = higgs_urls if has_higgs else other_urls
+            if base not in bucket:
+                bucket.append(base)
+    except Exception:                          # noqa: BLE001
+        pass
+    return higgs_urls + [u for u in other_urls if u not in higgs_urls]
+
+
+def ensure_higgs_voice_local(voice_id: str) -> Optional[Path]:
+    """确保本机存在指定 Higgs 音色，缺失时从对端拉取缓存。"""
+    vid = str(voice_id or "").strip()
+    if not vid or not _valid_higgs_clone_name(vid):
+        return None
+    existing = higgs_voice_ref_path(vid)
+    if existing is not None:
+        return existing
+    root = _higgs_clone_dir()
+    if root is None:
+        return None
+    with _HIGGS_SYNC_LOCK:
+        existing = higgs_voice_ref_path(vid)
+        if existing is not None:
+            return existing
+        try:
+            from app.core.compute.cluster import get_cluster_manager
+            http = get_cluster_manager().infer_http
+        except Exception:                      # noqa: BLE001
+            return None
+        import base64 as _b64
+        import json as _json
+        qvid = urllib.parse.quote(vid, safe="")
+        for base in _peer_voice_base_urls():
+            try:
+                r = http.get(
+                    f"{base}/api/tts/higgs/voices/{qvid}/ref?local_only=1",
+                    timeout=(2.0, 10.0),
+                )
+                if not r.ok or len(r.content or b"") <= 44 or r.content[:4] != b"RIFF":
+                    continue
+                meta: dict = {}
+                raw_hdr = r.headers.get("X-Higgs-Voice-Meta") or ""
+                if raw_hdr:
+                    try:
+                        parsed = _json.loads(_b64.b64decode(raw_hdr).decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except Exception:          # noqa: BLE001
+                        meta = {}
+                meta["id"] = vid
+                meta["status"] = "ready"
+                meta.setdefault("origin", "peer_sync")
+                meta.setdefault("created", time.time())
+                root.mkdir(parents=True, exist_ok=True)
+                wav_dst = root / (vid + ".wav")
+                json_dst = root / (vid + ".json")
+                tmp_wav = root / (vid + ".wav.tmp")
+                tmp_json = root / (vid + ".json.tmp")
+                tmp_wav.write_bytes(r.content)
+                os.replace(tmp_wav, wav_dst)
+                tmp_json.write_text(
+                    _json.dumps(meta, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_json, json_dst)
+                LOG.info(
+                    "tts: synced Higgs voice %r from peer %s (%d bytes)",
+                    vid, base, len(r.content),
+                )
+                return wav_dst
+            except Exception as exc:           # noqa: BLE001
+                LOG.debug("tts: peer voice sync %r from %s failed: %s", vid, base, exc)
+    return None
+
+
+def higgs_voice_meta(voice_id_or_name: str) -> dict:
+    """Higgs 音色元数据：读注册表同名 ``.json``。
+
+    返回字段：``ref_seconds`` / ``source`` / ``created`` / ``ref_text``（存在才带）。
+    文件缺失或坏 json 一律返回 ``{}``（合成时走默认值）。
+    """
+    meta = higgs_voice_full_meta(voice_id_or_name)
+    return {k: meta[k] for k in ("ref_seconds", "source", "created", "ref_text") if k in meta}
 
 
 def voice_catalog(model_dir=None) -> dict:

@@ -17,6 +17,7 @@ Mirrors ``app/api/video_detection.py``:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -44,10 +45,12 @@ from wdnapps_audio_chat.cards.tts.service import (
     TtsSession,
     VOICE_PREVIEW_DIR,
     default_ref_speaker,
+    ensure_higgs_voice_local,
     get_session,
     higgs_default_voice,
     higgs_preview_path,
     higgs_voice_catalog,
+    higgs_voice_full_meta,
     higgs_voice_ref_path,
     voice_catalog,
 )
@@ -173,6 +176,48 @@ def _merged_higgs_voice_catalog(local_only: bool = False) -> dict:
             continue
     cat["voices"] = voices
     return cat
+
+
+def _first_merged_higgs_voice() -> str:
+    for mv in (_merged_higgs_voice_catalog().get("voices") or []):
+        if (mv.get("kind") == "clone" and mv.get("status") == "ready"
+                and not mv.get("dubbing_only") and mv.get("id")):
+            return str(mv["id"])
+    return ""
+
+
+@router.get("/higgs/voices/{name}/ref")
+async def tts_higgs_voice_ref(name: str, local_only: bool = False):
+    """Higgs 参考音色原始 WAV（响应头附带元数据）。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise HTTPException(status_code=400, detail="音色名不合法")
+    path = higgs_voice_ref_path(name)
+    if path is not None:
+        meta = higgs_voice_full_meta(name)
+        headers = (
+            {"X-Higgs-Voice-Meta": base64.b64encode(
+                json.dumps(meta, ensure_ascii=False).encode("utf-8")).decode("ascii")}
+            if meta else {}
+        )
+        return FileResponse(str(path), media_type="audio/wav", headers=headers)
+    if not local_only:
+        for base in _peer_higgs_base_urls():
+            try:
+                from app.core.compute.cluster import get_cluster_manager
+                r = get_cluster_manager().infer_http.get(
+                    f"{base}/api/tts/higgs/voices/{name}/ref?local_only=1",
+                    timeout=(2.0, 10.0),
+                )
+                if r.ok and r.content:
+                    hm = r.headers.get("X-Higgs-Voice-Meta")
+                    return Response(
+                        content=r.content,
+                        media_type="audio/wav",
+                        headers={"X-Higgs-Voice-Meta": hm} if hm else {},
+                    )
+            except Exception:  # noqa: BLE001
+                continue
+    raise HTTPException(status_code=404, detail="该音色参考音频不存在")
 
 
 @router.get("/higgs/voice-preview/{name}")
@@ -1354,21 +1399,19 @@ async def tts_start(payload: Optional[dict] = None) -> dict:
         if _is_remote_higgs:
             # 远端 Higgs 节点自行解析参考音频；若本机未传 ref_speaker，尝试从合并清单取默认音色。
             if not ref_speaker:
-                _merged = _merged_higgs_voice_catalog().get("voices") or []
-                for _mv in _merged:
-                    if (_mv.get("kind") == "clone" and _mv.get("status") == "ready"
-                            and not _mv.get("dubbing_only") and _mv.get("id")):
-                        ref_speaker = str(_mv["id"])
-                        break
+                ref_speaker = _first_merged_higgs_voice()
         else:
             _avail_higgs = _higgs_available_voice_ids()
             if not ref_speaker:
-                ref_speaker = higgs_default_voice()
+                ref_speaker = higgs_default_voice() or _first_merged_higgs_voice()
                 if not ref_speaker:
                     raise HTTPException(
                         status_code=400,
                         detail="Higgs 音色注册表为空（请先安装音色包）",
                     )
+            if ref_speaker not in _avail_higgs or higgs_voice_ref_path(ref_speaker) is None:
+                if ensure_higgs_voice_local(ref_speaker) is not None:
+                    _avail_higgs = _higgs_available_voice_ids()
             if ref_speaker not in _avail_higgs:
                 raise HTTPException(
                     status_code=400,

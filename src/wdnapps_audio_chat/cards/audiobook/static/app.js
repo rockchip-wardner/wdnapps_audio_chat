@@ -585,9 +585,14 @@
         await startSynth();
         return;
       }
-      if (status === "failed" && st.autoSynth) {
-        st.autoSynth = false;
-        setHint("脚本分析失败，未自动开始合成", true);
+      if (status === "failed") {
+        if (st.autoSynth) {
+          st.autoSynth = false;
+          setHint("脚本分析失败，未自动开始合成", true);
+        } else {
+          setHint("合成失败", true);
+        }
+        if (st.job && st.job.error) setError(st.job.error);
       }
       if (status === "script_ready") {
         setHint(isDubbingJob(st.job) ? "台词已载入，可点击「一键合成配音」" : "脚本已就绪，可点击「开始合成」");
@@ -599,7 +604,9 @@
       }
       if (status === "done" && !st.filesLoaded) {
         await loadFiles();
-        setHint("合成完成");
+        if (st.files && st.files.length > 0) {
+          setHint("合成完成");
+        }
         loadHistory(true);
       }
       if (!["analyzing", "synthesizing", "merging"].includes(status)) stopPolling();
@@ -680,7 +687,10 @@
       let t = prog.current || "";
       if (job.error) t = (t ? t + " · " : "") + job.error;
       if (!t) {
-        if (status === "done") t = job.scenario === "dubbing" ? "配音成品已生成，可在下方对比原片" : "全部片段已合成并合并完成";
+        const failedRuns = Number(prog.failed_runs || 0);
+        if (status === "done" && total > 0 && done === 0 && failedRuns > 0) {
+          t = "全部片段合成失败，未生成成品音频";
+        } else if (status === "done") t = job.scenario === "dubbing" ? "配音成品已生成，可在下方对比原片" : "全部片段已合成并合并完成";
         else if (status === "script_ready") t = job.scenario === "dubbing" ? "台词已载入，可点击「一键合成配音」" : "脚本已就绪，可点击「开始合成」";
         else if (status === "analyzing") t = "正在分析脚本…";
         else if (status === "stopped") t = "任务已停止";
@@ -1334,6 +1344,12 @@
       if (sum) sum.innerHTML = "";
       if (empty) empty.classList.add("hidden");
       clearPlayer();
+      const failedRuns = (report && Array.isArray(report.failed_runs)) ? report.failed_runs : [];
+      if (failedRuns.length > 0) {
+        const firstErr = String((failedRuns[0] && failedRuns[0].error) || "合成失败").trim();
+        setError(`合成失败（${failedRuns.length} 个片段失败，未生成成品音频）：${firstErr}`);
+        setHint("合成失败，未生成成品音频", true);
+      }
       updateDebug();
       return;
     }
@@ -2320,7 +2336,9 @@
       renderHistory();
       await loadScript();
       if (r.job.status === "done") await loadFiles();
-      setHint("已加载历史任务");
+      if (r.job.status !== "done" || (st.files && st.files.length > 0)) {
+        setHint("已加载历史任务");
+      }
     } catch (e) {
       setError(e.message);
       setHint("加载历史任务失败", true);
