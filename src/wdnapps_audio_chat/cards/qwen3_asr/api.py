@@ -296,6 +296,7 @@ async def post_asr_transcribe(
     start_sec: Optional[float] = Form(None),
     append: Optional[bool] = Form(None),
     translate_mode: Optional[str] = Form(None),
+    model_id: Optional[str] = Form(None),
 ) -> dict:
     """发起一次流式识别。
 
@@ -409,6 +410,7 @@ async def post_asr_transcribe(
                                      # 来要译文（视频来源：字幕逐行推进，译文
                                      # 必须逐行跟着，见 ``post_translate_line``）。
                                      tr_mode=(translate_mode or "sentence"),
+                                     model_id=(model_id or "").strip() or None,
                                      # ⚠️ **主循环**：译文要广播给 WS 订阅者，
                                      # 而订阅队列属于主循环 ⇒ 必须把它传下去
                                      # （识别自己跑在另一个线程的另一个循环里，
@@ -547,7 +549,7 @@ async def post_live_start(body: Optional[dict] = Body(None)) -> dict:
         source=source, sample_rate=sample_rate, n_channels=n_channels,
         sample_width=sample_width, chunk_ms=chunk_ms)
     try:
-        session.select_session()
+        session.select_session(model_id=str(data.get("model_id") or "").strip() or None)
     except RuntimeError as e:
         # 「功能未启用: swcap_audio_asr」 —— 模型没在算力页启动。
         mgr.drop(session.stream_id)
@@ -874,6 +876,8 @@ class InterpStartPayload(BaseModel):
     #:
     #: ⚠️ 空 = 不限制（老客户端 / 老前端）。
     client_id: Optional[str] = None
+    tts_model_id: Optional[str] = None
+    tr_model_id: Optional[str] = None
 
 
 class InterpSettingsPayload(BaseModel):
@@ -972,6 +976,8 @@ async def post_interp_start(payload: Optional[InterpStartPayload] = Body(None)) 
         source=data.source or "live",
         # ⚠️ **标签页 id**（2026-11-25）—— 只认这个标签页的播放头。
         client_id=str(data.client_id or ""),
+        tts_model_id=(data.tts_model_id or "").strip() or None,
+        tr_model_id=(data.tr_model_id or "").strip() or None,
     )
     return {"ok": True, **status}
 
@@ -1093,6 +1099,8 @@ class DubStartPayload(BaseModel):
     speaker: Optional[str] = None
     #: 参考音色（voice-clone）。
     ref_speaker: Optional[str] = None
+    #: 可选：指定 TTS 模型 target_id（本机或局域网远端）
+    tts_model_id: Optional[str] = None
 
 
 @router.post("/dub/start")
@@ -1142,6 +1150,7 @@ async def post_dub_start(payload: Optional[DubStartPayload] = Body(None)) -> dic
             source_path=str(src),
             target_lang=target,
             ref_speaker=(data.ref_speaker or ""),
+            tts_model_id=(data.tts_model_id or "").strip(),
         )
     except DubBusyError as exc:
         # ⚠️⚠️ **严格互斥**（2026-11-27 用户要求）—— 页面上的识别在跑 ⇒

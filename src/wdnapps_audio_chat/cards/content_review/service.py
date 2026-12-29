@@ -282,32 +282,41 @@ class ContentReviewManager:
         npu_index = None
         if inst is not None and isinstance(inst.get("npu_index"), int):
             npu_index = int(inst["npu_index"])
-        enabled = inst_status == "running"
+        local_enabled = inst_status == "running"
+        remote_running_all = self._remote_running_instances(reg)
+        remote_for_mid = [r for r in remote_running_all if r.get("model_id") == mid]
+        remote_enabled = bool(remote_for_mid) or bool(remote_running_all)
+        enabled = local_enabled or remote_enabled
         presets = self._presets(reg)
         models = self._models(reg, presets)
         preset = presets.get(mid)
         installed = bool(preset) and bool(preset.get("exists"))
         label = self._label(preset, mid)
-        # ⚠️ **preset 可能是 None** —— 本板没装这个模型时，算力页的清单里
-        # 压根没有这一条（manifest 随模型文件夹分发）。上面 installed /
-        # label 都已经防了（label 走 _FALLBACK_LABELS），这里也要防 ——
-        # 否则「模型没装」会变成 500（状态接口挂掉 ⇒ 前端每 3 s 刷一条
-        # console error，整页日志全红），而正确行为是返回「未安装」。
         init_s = int((preset or {}).get("estimated_init_seconds") or 40)
 
         detail = "决策模型已就绪 —— 可以提交图文做内容审查。"
-        if not installed:
+        if local_enabled:
+            detail = "决策模型已就绪 —— 可以提交图文做内容审查。"
+        elif remote_enabled:
+            r0 = remote_for_mid[0] if remote_for_mid else remote_running_all[0]
+            host = r0.get("device_name") or r0.get("peer_ip") or "局域网节点"
+            rmid = r0.get("label") or r0.get("model_id") or mid
+            detail = f"局域网远端决策模型已就绪（{host} · {rmid}） —— 可直接提交图文做内容审查。"
+        elif not installed:
             detail = ("本机未安装决策模型 %s —— 装好后才能启用。" % mid)
         elif inst_status == "loading":
             detail = "决策模型正在加载（约 %d 秒），稍候即可提交。" % init_s
         elif inst_status == "error":
             detail = "决策模型启动失败：%s" % ((inst or {}).get("error")
                                               or "未知原因")
-        elif not enabled:
+        else:
             detail = "决策模型未启用 —— 启用后即可对图文做内容审查。"
 
         return {
             "enabled": enabled,
+            "local_enabled": local_enabled,
+            "remote_enabled": remote_enabled,
+            "remote_instances": remote_running_all,
             "model_id": mid,
             "model_label": label,
             "capability": CAPABILITY,
@@ -445,12 +454,18 @@ class ContentReviewManager:
             raise RuntimeError("请输入待审查的文字，或上传一张图片")
 
         reg = self._registry()
-        mid = self._resolve_model(model_id)
+        raw_mid = str(model_id or "").strip()
+        mid = DEFAULT_MODEL
         try:
-            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
-            # ⇒ 送审的**文字 / 图片**是用户的内容 ⇒ 不发给对端板子算。
-            session = reg.get_session_for_model(CAPABILITY, mid,
-                                                include_remote=False)
+            if raw_mid and (raw_mid.startswith("peer::") or raw_mid.startswith("local::")):
+                session = reg.get_session_for_model(CAPABILITY, raw_mid, include_remote=True)
+                mid = str(getattr(session, "model_id", "") or raw_mid)
+            elif raw_mid:
+                mid = self._resolve_model(raw_mid)
+                session = reg.get_session_for_model(CAPABILITY, mid, include_remote=True)
+            else:
+                session = reg.get_session(CAPABILITY, include_remote=True)
+                mid = str(getattr(session, "model_id", "") or DEFAULT_MODEL)
         except RuntimeError as exc:
             raise RuntimeError(
                 "决策模型未启用（%s 没有正在运行的实例）" % CAPABILITY
@@ -716,20 +731,51 @@ class ContentReviewManager:
         return _FALLBACK_LABELS.get(model_id, model_id)
 
     @staticmethod
+    def _remote_running_instances(reg) -> List[Dict[str, Any]]:
+        """局域网在线节点上正在运行的决策模型实例列表。"""
+        try:
+            all_running = reg.list_running_by_capability(CAPABILITY) or []
+            return [r for r in all_running if r.get("is_remote")]
+        except Exception:  # noqa: BLE001
+            return []
+
+    @staticmethod
     def _models(reg,
                 presets: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """全部候选模型的状态（界面渲染下拉用）。"""
+        """全部候选模型的状态（界面渲染下拉用，合并本机与局域网远端运行态）。"""
+        remote_all = ContentReviewManager._remote_running_instances(reg)
+        remote_by_mid: Dict[str, List[Dict[str, Any]]] = {}
+        for r in remote_all:
+            rmid = str(r.get("model_id") or "").strip()
+            if rmid:
+                remote_by_mid.setdefault(rmid, []).append(r)
+
+        seen: set = set()
         out: List[Dict[str, Any]] = []
-        for mid in MODEL_IDS:
+        for mid in list(MODEL_IDS) + [m for m in remote_by_mid if m not in MODEL_IDS]:
+            if mid in seen:
+                continue
+            seen.add(mid)
             preset = presets.get(mid)
             inst = ContentReviewManager._find_instance(reg, mid)
+            local_running = bool(inst and inst.get("status") == "running")
+            rem_list = remote_by_mid.get(mid) or []
+            remote_running = bool(rem_list)
+            r0 = rem_list[0] if rem_list else None
+            label = (
+                ContentReviewManager._label(preset, mid)
+                if preset
+                else str((r0 or {}).get("label") or ContentReviewManager._label(None, mid))
+            )
             out.append({
                 "id": mid,
-                "label": ContentReviewManager._label(preset, mid),
+                "label": label,
                 "installed": bool(preset) and bool(preset.get("exists")),
-                "memory_mb": int((preset or {}).get("memory_estimate_mb") or 0),
-                "running": bool(inst and inst.get("status") == "running"),
-                "instance_status": (inst or {}).get("status") or "not_loaded",
+                "memory_mb": int((preset or {}).get("memory_estimate_mb") or (r0 or {}).get("memory_estimate_mb") or 0),
+                "running": local_running or remote_running,
+                "local_running": local_running,
+                "remote_running": remote_running,
+                "instance_status": "running" if (local_running or remote_running) else ((inst or {}).get("status") or "not_loaded"),
                 "npu_index": (inst or {}).get("npu_index"),
             })
         return out

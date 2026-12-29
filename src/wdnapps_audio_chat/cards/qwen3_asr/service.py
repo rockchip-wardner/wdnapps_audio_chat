@@ -2101,7 +2101,7 @@ class _AsrManager:
             reg = peek_registry()
             if reg is None:
                 return ""
-            handles = reg.list_sessions(self.CAPABILITY, include_remote=False)
+            handles = reg.list_sessions(self.CAPABILITY, include_remote=True)
         except Exception:  # noqa: BLE001 — 查不到就当没启用
             return ""
         return (handles[0].model_id or "") if handles else ""
@@ -2261,6 +2261,7 @@ class _AsrManager:
             self._id_seq += 1
             rid = self._id_seq
             self._current_request_id = rid
+            self._requested_model_id = ""
             self._last_started = time.time()
             self._rounds = []
             self._language = ""
@@ -2942,18 +2943,20 @@ class _AsrManager:
             return self._current_request_id != rid
 
     # -------------------------------------------------------------- 推理
-    def _select_session(self):
-        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。
-
-        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
-        ⇒ 送进来的是**麦克风 / 音频文件** ⇒ 不发给对端板子算。
-        ⇒ 对端**确实有** qwen3-asr（``adopted``）⇒ 不带这个开关就一定会
-        被它抢到 ⇒ 本机明明在跑也未必用本机。
-        """
+    def _select_session(self, model_id: Optional[str] = None):
+        """拿 ASR 的 session（支持本机及局域网远端 target_id）；没启用就抛 RuntimeError。"""
         from app.core.compute.registry import get_registry
 
         registry = get_registry()
-        handles = registry.list_sessions(self.CAPABILITY, include_remote=False)
+        req_mid = (model_id or getattr(self, "_requested_model_id", "") or "").strip()
+        if req_mid:
+            sess = registry.get_session_for_model(
+                self.CAPABILITY, req_mid, include_remote=True)
+            with self._lock:
+                self._session = sess
+                self._model_id = req_mid
+            return req_mid, sess
+        handles = registry.list_sessions(self.CAPABILITY, include_remote=True)
         if not handles:
             raise RuntimeError("功能未启用: {}".format(self.CAPABILITY))
         chosen = handles[0]
@@ -2978,6 +2981,7 @@ class _AsrManager:
         sentence_max_chars: int = 0,
         merge_short_chars: int = 0,
         pause_spans: Optional[Sequence[Tuple[float, float]]] = None,
+        model_id: Optional[str] = None,
     ) -> int:
         """发起一次**流式**识别（文件 / 视频）。返回 request_id。
 
@@ -3057,6 +3061,7 @@ class _AsrManager:
             self._id_seq += 1
             rid = self._id_seq
             self._current_request_id = rid
+            self._requested_model_id = (model_id or "").strip()
             self._last_started = time.time()
             if not append:
                 self._rounds = []
@@ -4536,16 +4541,19 @@ class _LiveAsrSession:
         self._last_seen = time.monotonic()
 
     # -------------------------------------------------------------- 生命周期
-    def select_session(self):
-        """拿 ASR 的 RPC session；没启用就抛 RuntimeError（HTTP 502）。
-
-        ⚠️⚠️ **只许本机**（2026-12-01）—— 同 ``_select_session``：
-        音频是用户的数据 ⇒ 不发给对端板子。
-        """
+    def select_session(self, model_id: Optional[str] = None):
+        """拿 ASR 的 session（支持本机及局域网远端 target_id）；没启用就抛 RuntimeError。"""
         from app.core.compute.registry import get_registry
 
         registry = get_registry()
-        handles = registry.list_sessions(self.CAPABILITY, include_remote=False)
+        req_mid = (model_id or "").strip()
+        if req_mid:
+            sess = registry.get_session_for_model(
+                self.CAPABILITY, req_mid, include_remote=True)
+            self._session = sess
+            self._model_id = req_mid
+            return sess
+        handles = registry.list_sessions(self.CAPABILITY, include_remote=True)
         if not handles:
             raise RuntimeError("功能未启用: {}".format(self.CAPABILITY))
         chosen = handles[0]

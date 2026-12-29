@@ -196,6 +196,7 @@ class ChatRequest:
     text:      str   = ""
     ts:        float = 0.0
     enable_thinking: bool = False
+    model_id:  str   = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -294,7 +295,7 @@ class _TextChatManager:
 
         try:
             handles = get_registry().list_sessions(
-                CAPABILITY, include_remote=False,
+                CAPABILITY, include_remote=True,
             )
         except Exception:  # noqa: BLE001
             handles = []
@@ -378,7 +379,8 @@ class _TextChatManager:
             self._error = error
 
     # -------------------------------------------------------------- REST API
-    def send(self, text: str, *, enable_thinking: bool = False) -> int:
+    def send(self, text: str, *, enable_thinking: bool = False,
+             model_id: Optional[str] = None) -> int:
         """发起一轮推理；返回 request_id；上一轮还在跑抛 ValueError。"""
         text = (text or "").strip()
         if not text:
@@ -391,7 +393,8 @@ class _TextChatManager:
             self._last_started = time.time()
             self._set_state(self.STATE_LOADING)
         req = ChatRequest(id=rid, text=text, ts=self._last_started,
-                          enable_thinking=bool(enable_thinking))
+                          enable_thinking=bool(enable_thinking),
+                          model_id=(model_id or "").strip() if isinstance(model_id, str) else "")
         # 立即 echo 给前端（不用等 worker 排到队首）
         self._broadcast({"type": "user_echo", "request_id": rid, "text": text})
         self._broadcast({"type": "state", "state": self.snapshot()})
@@ -467,7 +470,7 @@ class _TextChatManager:
         # 1. 拿 LLMRPCSession：按候选顺序（声明偏好 → 已装 provider →
         #    正在跑的 provider）。实际用哪个以运行中的实例为准。
         try:
-            model_id, session = self._select_session()
+            model_id, session = self._select_session(req.model_id or None)
         except RuntimeError as e:
             with self._lock:
                 self._set_state(self.STATE_ERROR, error=str(e))
@@ -625,26 +628,27 @@ class _TextChatManager:
         })
         self._broadcast({"type": "state", "state": self.snapshot()})
 
-    def _select_session(self):
-        """取本卡能提供 ``CAPABILITY`` 的 session（按候选顺序试）。
-
-        候选 = 卡片声明的偏好 → 本板已装 provider → 正在跑的 provider。
-        「都拿不到」时抛 ``RuntimeError("功能未启用: swcap_text_chat")`` ——
-        文案不变（前端 / 微信桥都按它判「功能未启用」）。
-        """
+    def _select_session(self, requested_model_id: Optional[str] = None):
+        """取本卡能提供 ``CAPABILITY`` 的 session（支持用户指定的本机或远端目标）。"""
         from app.core.compute.registry import get_registry
 
         reg = get_registry()
+        chosen = (requested_model_id or "").strip() if isinstance(requested_model_id, str) else ""
+        if chosen:
+            sess = reg.get_session_for_model(CAPABILITY, chosen, include_remote=True)
+            return getattr(sess, "model_id", chosen) or chosen, sess
         last_error: Optional[RuntimeError] = None
-        for model_id in _candidate_models():
+        handles = reg.list_sessions(CAPABILITY, include_remote=True)
+        running_ids = [h.model_id for h in handles]
+        for model_id in _candidate_models(running_ids):
             try:
-                # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的
-                # 服务**）⇒ 聊天内容是用户的数据 ⇒ 不发给对端板子算。
                 return model_id, reg.get_session_for_model(
-                    CAPABILITY, model_id, include_remote=False,
+                    CAPABILITY, model_id, include_remote=True,
                 )
             except RuntimeError as e:
                 last_error = e
+        if handles:
+            return handles[0].model_id, handles[0].session
         raise RuntimeError(f"功能未启用: {CAPABILITY}") from last_error
 
     @staticmethod
@@ -652,7 +656,7 @@ class _TextChatManager:
         spec = getattr(session, "spec", None)
         context_limit = int(getattr(spec, "max_context_len", 0) or 0)
         if context_limit <= 0:
-            raise RuntimeError("模型未提供 max_context_len，无法计算上下文窗口")
+            context_limit = 16384
         return context_limit, MAX_NEW_TOKENS
 
     def _resolve_tool_names(self) -> List[str]:

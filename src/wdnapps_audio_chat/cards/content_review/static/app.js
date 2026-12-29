@@ -77,6 +77,7 @@
       if (loaded.notice) this.setRunNote(loaded.notice, "ok");
 
       this._modelId = loadModelId();
+      window.loadModelPick?.("cr-infer-model-pick", "swcap_decision", "cr.infer_model_id");
 
       $("cr-enable-btn")?.addEventListener("click", () => this.enable());
       $("cr-disable-btn")?.addEventListener("click", () => this.disable());
@@ -131,6 +132,8 @@
 
     render(st) {
       const enabled = !!st.enabled;
+      const localEnabled = st.local_enabled !== undefined ? !!st.local_enabled : enabled;
+      const remoteOnly = enabled && !localEnabled;
       const pending = st.instance_status === "loading" || this._busy;
 
       // ---- 模型下拉（选项来自后端，别在前端写死标签） ----
@@ -141,13 +144,14 @@
 
       const title = $("cr-status-title") || $("cr-service-title");
       if (title) {
-        title.textContent = enabled
+        title.textContent = localEnabled
           ? "决策模型已就绪"
-          : (pending ? "决策模型处理中…" : "决策模型未启用");
+          : (remoteOnly ? "决策模型已就绪（局域网远端）"
+            : (pending ? "决策模型处理中…" : "决策模型未启用"));
       }
       const badge = $("cr-service-badge");
       if (badge) {
-        badge.textContent = enabled ? "就绪" : (pending ? "处理中" : "未就绪");
+        badge.textContent = localEnabled ? "就绪" : (remoteOnly ? "远端就绪" : (pending ? "处理中" : "未就绪"));
         badge.dataset.kind = enabled ? "npu" : (pending ? "pending" : "remote");
       }
       const detail = $("cr-service-detail");
@@ -156,15 +160,15 @@
       const enableBtn = $("cr-enable-btn");
       const disableBtn = $("cr-disable-btn");
       if (enableBtn) {
-        enableBtn.disabled = this._busy || enabled || !st.installed;
-        enableBtn.textContent = this._busy && !enabled ? "正在启用…" : "启用决策模型";
+        enableBtn.disabled = this._busy || localEnabled || !st.installed;
+        enableBtn.textContent = this._busy && !localEnabled ? "正在启用…" : "启用本机决策模型";
         enableBtn.title = !st.installed
-          ? "本机未安装决策模型，无法启用"
-          : (enabled ? "决策模型已启用" : "起一个决策模型实例（默认第一张 1828 协卡）");
+          ? "本机未安装决策模型（可直接选择下方局域网远端算力）"
+          : (localEnabled ? "本机决策模型已启用" : "起一个本机决策模型实例（默认第一张 1828 协卡）");
       }
       if (disableBtn) {
-        disableBtn.disabled = this._busy || (!enabled && !pending);
-        disableBtn.textContent = this._busy && enabled ? "正在禁用…" : "禁用决策模型";
+        disableBtn.disabled = this._busy || (!localEnabled && !pending);
+        disableBtn.textContent = this._busy && localEnabled ? "正在禁用…" : "禁用本机决策模型";
       }
 
       const note = $("cr-service-note");
@@ -220,23 +224,26 @@
       models.forEach((m) => {
         const opt = document.createElement("option");
         opt.value = m.id;
-        // 没装的标出来 —— 选了也没用（后端会拒绝启用）。
         const bits = [m.label || m.id];
-        if (!m.installed) bits.push("（未安装）");
+        if (!m.installed && !m.remote_running) bits.push("（未安装）");
         else if (m.memory_mb) bits.push("（约 " + m.memory_mb + " MB）");
-        if (m.running) bits.push("· 运行中");
+        if (m.local_running) bits.push("· 本机运行中");
+        else if (m.remote_running) bits.push("· 远端运行中");
+        else if (m.running) bits.push("· 运行中");
         opt.textContent = bits.join(" ");
-        opt.disabled = !m.installed;
+        opt.disabled = !m.installed && !m.remote_running;
         if (m.id === this._modelId) opt.selected = true;
         sel.appendChild(opt);
       });
-      sel.disabled = models.every((m) => !m.installed);
+      sel.disabled = models.every((m) => !m.installed && !m.remote_running);
 
       const hint = $("cr-model-hint");
       if (hint) {
         const cur = models.find((m) => m.id === this._modelId);
         if (!cur) {
           hint.textContent = "";
+        } else if (cur.remote_running && !cur.local_running) {
+          hint.textContent = "局域网远端节点已运行该模型，可直接审查";
         } else if (!cur.installed) {
           hint.textContent = "本机没装这个模型";
         } else if (cur.memory_mb) {
@@ -422,7 +429,7 @@
             text: text,
             items: items,
             image_b64: this._imageB64 || "",
-            model_id: this._modelId || "",
+            model_id: window.getModelPickTarget?.("cr-infer-model-pick") || this._modelId || "",
           }),
         });
         const data = await r.json().catch(() => null);

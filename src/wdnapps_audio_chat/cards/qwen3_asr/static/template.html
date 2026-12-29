@@ -194,6 +194,13 @@
                 <span class="asr-block-hint">选好来源后在这里把识别跑起来；结果实时刷新到页面底部的「实时结果」框里。</span>
               </header>
 
+              <div class="wdn-model-pick-row">
+                <label class="wdn-model-pick-label" for="asr-model-pick">语音识别算力模型</label>
+                <select id="asr-model-pick" class="wdn-model-pick"
+                        data-capability="swcap_audio_asr"
+                        title="选择本机或局域网内已启动的语音识别模型"></select>
+              </div>
+
               <!-- ① 文件 / 视频来源：开始识别 / 停止 -->
               <div class="asr-rec-row" id="asr-rec-run">
                 <span class="asr-btn-group">
@@ -354,6 +361,18 @@
               <div class="asr-tr-hint">
                 「朗读语言」是同传从扬声器念出来的语言；想让听到的和看到的一致，就跟上面的「显示语言」选成一样。
               </div>
+              <div class="wdn-model-pick-row">
+                <label class="wdn-model-pick-label" for="asr-interp-tr-pick">翻译算力模型</label>
+                <select id="asr-interp-tr-pick" class="wdn-model-pick"
+                        data-capability="swcap_translate"
+                        title="选择本机或局域网内已启动的翻译模型"></select>
+              </div>
+              <div class="wdn-model-pick-row">
+                <label class="wdn-model-pick-label" for="asr-interp-tts-pick">语音合成算力模型</label>
+                <select id="asr-interp-tts-pick" class="wdn-model-pick"
+                        data-capability="swcap_text_to_speech"
+                        title="选择本机或局域网内已启动的语音合成模型"></select>
+              </div>
               <div class="asr-tr-head">
                 <button type="button" class="vd-btn vd-btn-primary" id="asr-interp-start">开始同传</button>
                 <button type="button" class="vd-btn" id="asr-interp-stop" disabled>停止同传</button>
@@ -404,24 +423,14 @@
                 <select id="asr-dub-target" class="tts-select"></select>
                 <label class="asr-file-label" for="asr-dub-voice">音色</label>
                 <select id="asr-dub-voice" class="tts-select"></select>
-                <!--
-                  ⚠️ **顺序 = 生成配音版 → 停止**（2026-11-27 用户要求）——
-                    与上面「实时翻译」那一行（开始识别 → 停止）**同一种读法**
-                    ⇒ 两块控件行一眼就能对上。
-
-                  ⚠️ 按钮**包在一个组里**（``.asr-btn-group``）—— 屏幕窄的
-                    时候整组一起换行。
-
-                  ⚠️⚠️ **「清空」不在这儿了**（2026-11-27 用户要求）—— 原来
-                    「实时翻译」和「配音导出」**各有一个**「清空」⇒ 两个按钮
-                    各清一半 ⇒ 用户得先想「我要清的是哪个」⇒ **统一成一个**，
-                    挪到**「显示模式」下拉的正右边**（那个下拉当前显示的就是
-                    「实时结果」）⇒ **一个按钮清所有结果**（含这里的逐句导出
-                    结果）。
-
-                  ⚠️ **清空清的是「结果」，不删生成的文件** —— 产物在源文件
-                    同级目录里，用户还要拿去播 ⇒ 「清空」≠「删文件」。
-                -->
+              </div>
+              <div class="wdn-model-pick-row">
+                <label class="wdn-model-pick-label" for="asr-dub-tts-pick">语音合成算力模型</label>
+                <select id="asr-dub-tts-pick" class="wdn-model-pick"
+                        data-capability="swcap_text_to_speech"
+                        title="选择本机或局域网内已启动的语音合成模型"></select>
+              </div>
+              <div class="asr-tr-head">
                 <span class="asr-btn-group">
                   <button type="button" class="vd-btn vd-btn-primary" id="asr-dub-start">生成配音版</button>
                   <button type="button" class="vd-btn" id="asr-dub-stop" disabled>停止</button>

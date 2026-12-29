@@ -1017,6 +1017,12 @@ const Qwen3Asr = {
     if (this._inited) return;
     this._inited = true;
     const $ = (id) => document.getElementById(id);
+    if (typeof window.loadModelPick === "function") {
+      window.loadModelPick("asr-model-pick", "swcap_audio_asr", "asr.model_id");
+      window.loadModelPick("asr-interp-tr-pick", "swcap_translate", "asr.interp_tr_model_id");
+      window.loadModelPick("asr-interp-tts-pick", "swcap_text_to_speech", "asr.interp_tts_model_id");
+      window.loadModelPick("asr-dub-tts-pick", "swcap_text_to_speech", "asr.dub_tts_model_id");
+    }
 
     $("asr-file")?.addEventListener("change", (e) => {
       const f = e.target.files && e.target.files[0];
@@ -1869,6 +1875,8 @@ const Qwen3Asr = {
       // ⚠️ **配音导出**走的是**句级**（后端切句 ⇒ 离线 ⇒ 不用赶时间）
       //    ⇒ 那边每句都是完整的话 ⇒ 译文最准。
       if (this._trMode === "line") fd.append("translate_mode", "line");
+      const asrMid = window.getModelPickTarget ? window.getModelPickTarget("asr-model-pick") : "";
+      if (asrMid) fd.append("model_id", asrMid);
       // ⚠️ **409 要重试一次**（2026-12-02 加）——
       //
       // 409 = 「上一条识别还在进行中」⇒ 说明**停还没生效**（后端那条线程
@@ -4093,9 +4101,10 @@ const Qwen3Asr = {
         this._trQueueDepth = st.queue_depth;
       }
       this._tr.modelReady = !!model.running;
+      this._tr.modelRemoteOnly = !!(model.running && !model.local_running && model.remote_running);
       this._tr.modelId = model.model_id || this._tr.modelId || "";
       this._tr.modelStatus = model.running
-        ? "翻译模型就绪"
+        ? (this._tr.modelRemoteOnly ? "翻译模型就绪（远端）" : "翻译模型就绪")
         : (model.installed ? "翻译模型未启动" : "本机没装翻译模型");
       this._trSyncUi();
       // ⚠️ **刚知道「实时翻译开着」⇒ 把还欠着的行补要一次**。
@@ -4668,6 +4677,7 @@ const Qwen3Asr = {
           n_channels: 1,
           sample_width: 2,
           chunk_ms: LIVE_CHUNK_MS,
+          model_id: (window.getModelPickTarget ? window.getModelPickTarget("asr-model-pick") : "") || undefined,
         }),
       });
       const data = await r.json().catch(() => ({}));
@@ -5423,6 +5433,8 @@ const Qwen3Asr = {
       // ⚠️ **配音导出**走的是**句级**（后端切句 ⇒ 离线 ⇒ 不用赶时间）
       //    ⇒ 那边每句都是完整的话 ⇒ 译文最准。
       if (this._trMode === "line") fd.append("translate_mode", "line");
+      const asrMid2 = window.getModelPickTarget ? window.getModelPickTarget("asr-model-pick") : "";
+      if (asrMid2) fd.append("model_id", asrMid2);
       // 不带 online_* 参数 → SDK 用 ONLINE_*_DEFAULT（= C demo 常量）
 
       // ⚠️⚠️ **媒体必须在 ``await`` 之前起播**（实测 2026-11-23）：
@@ -6511,6 +6523,8 @@ const Qwen3Asr = {
       // ⚠️ **标签页 id**（2026-11-25）—— 服务端只认这个标签页的播放头
       // （多标签页会互相覆盖播放头 ⇒ 对齐失效 ⇒ 声音不跟随字幕）。
       client_id: this._interpClientId(),
+      tts_model_id: (window.getModelPickTarget ? window.getModelPickTarget("asr-interp-tts-pick") : "") || undefined,
+      tr_model_id: (window.getModelPickTarget ? window.getModelPickTarget("asr-interp-tr-pick") : "") || undefined,
     };
     try {
       const r = await fetch("/api/qwen3-asr/interp/start", {
@@ -8035,6 +8049,7 @@ const Qwen3Asr = {
           path: path,
           target_lang: target,
           ref_speaker: this._dub.refSpeaker,
+          tts_model_id: (window.getModelPickTarget ? window.getModelPickTarget("asr-dub-tts-pick") : "") || undefined,
         }),
       });
       const d = await r.json();

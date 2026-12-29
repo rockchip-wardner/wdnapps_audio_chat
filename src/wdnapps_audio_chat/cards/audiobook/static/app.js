@@ -532,7 +532,12 @@
       }
       if (f.input_mode === "upload") f.text = "";
       if (!f.text.trim() && !upload_id) throw new Error("请输入正文或上传文件");
-      const body = Object.assign({ owner: OWNER, upload_id: upload_id }, f);
+      const body = Object.assign({
+        owner: OWNER,
+        upload_id: upload_id,
+        llm_model_id: (window.getModelPickTarget ? window.getModelPickTarget("ab-llm-model-pick") : "") || "",
+        tts_model_id: (window.getModelPickTarget ? window.getModelPickTarget("ab-tts-model-pick") : "") || "",
+      }, f);
       delete body.input_mode;
       const r = await api("/jobs", { method: "POST", body: JSON.stringify(body) });
       st.jobId = r.job.id;
@@ -1208,7 +1213,13 @@
     try {
       setHint("开始合成…");
       st.filesLoaded = false;
-      await api("/jobs/" + st.jobId + "/synthesize", { method: "POST", body: JSON.stringify({ owner: OWNER }) });
+      await api("/jobs/" + st.jobId + "/synthesize", {
+        method: "POST",
+        body: JSON.stringify({
+          owner: OWNER,
+          tts_model_id: (window.getModelPickTarget ? window.getModelPickTarget("ab-tts-model-pick") : "") || "",
+        }),
+      });
       startPolling();
     } catch (e) { setError(e.message); setHint("启动合成失败", true); }
   }
@@ -1589,7 +1600,11 @@
       st.filesLoaded = false;
       const r = await api("/jobs/" + jobId + "/dubbing/synthesize", {
         method: "POST",
-        body: JSON.stringify({ owner: OWNER, force: !!force }),
+        body: JSON.stringify({
+          owner: OWNER,
+          force: !!force,
+          tts_model_id: (window.getModelPickTarget ? window.getModelPickTarget("ab-dub-tts-model-pick") : "") || "",
+        }),
       });
       if (st.jobId !== jobId) return;
       if (r && r.cached) {
@@ -2339,6 +2354,16 @@
   async function init() {
     bind();
     await fetchMeta();
+    if (typeof window.loadModelPick === "function") {
+      window.loadModelPick("ab-llm-model-pick", "swcap_text_chat", "audiobook.llm_model_id");
+      const onTtsLoaded = (insts) => {
+        if ((!st.voices || !st.voices.length) && Array.isArray(insts) && insts.length > 0) {
+          fetchMeta().catch(() => {});
+        }
+      };
+      window.loadModelPick("ab-tts-model-pick", "swcap_text_to_speech", "audiobook.tts_model_id", { onLoaded: onTtsLoaded });
+      window.loadModelPick("ab-dub-tts-model-pick", "swcap_text_to_speech", "audiobook.dub_tts_model_id", { onLoaded: onTtsLoaded });
+    }
     syncControls();
     renderJob();
     updateDebug();

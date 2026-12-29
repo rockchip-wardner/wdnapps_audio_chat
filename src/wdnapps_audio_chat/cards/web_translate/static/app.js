@@ -93,6 +93,7 @@
       $("wt-disable-btn")?.addEventListener("click", () => this.disable());
       $("wt-test-btn")?.addEventListener("click", () => this.test());
       $("wt-copy-url")?.addEventListener("click", () => this.copyUrl());
+      window.loadModelPick?.("wt-model-pick", "swcap_translate", "wt.model_id");
       $("wt-test-input")?.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
@@ -128,24 +129,27 @@
 
     render(st) {
       const enabled = !!st.enabled;
+      const remoteReady = !!st.remote_ready;
+      const anyReady = enabled || remoteReady;
       const pending = st.instance_status === "loading" || this._busy;
       const installed = !!st.installed;
 
       // ---- 状态条 ----
       const box = $("wt-service");
       if (box) {
-        box.dataset.state = enabled ? "on" : (pending ? "pending" : "off");
+        box.dataset.state = anyReady ? "on" : (pending ? "pending" : "off");
       }
       const title = $("wt-service-title");
       if (title) {
         title.textContent = enabled
           ? "翻译服务已启用"
-          : (pending ? "翻译服务处理中…" : "翻译服务未启用");
+          : (remoteReady ? "翻译服务已就绪（局域网远端 NPU）"
+            : (pending ? "翻译服务处理中…" : "翻译服务未启用"));
       }
       const badge = $("wt-service-badge");
       if (badge) {
-        badge.textContent = enabled ? "NPU 翻译" : (pending ? "处理中" : "外网翻译");
-        badge.dataset.kind = enabled ? "npu" : (pending ? "pending" : "remote");
+        badge.textContent = enabled ? "NPU 翻译" : (remoteReady ? "远端 NPU" : (pending ? "处理中" : "外网翻译"));
+        badge.dataset.kind = anyReady ? "npu" : (pending ? "pending" : "remote");
       }
       const detail = $("wt-service-detail");
       if (detail) detail.textContent = st.detail || "";
@@ -243,12 +247,12 @@
       // ---- 页头 / 卡头徽标 ----
       const line = $("wt-status-line");
       if (line) {
-        line.textContent = enabled ? "已启用" : (pending ? "处理中" : "未启用");
+        line.textContent = enabled ? "已启用" : (remoteReady ? "远端就绪" : (pending ? "处理中" : "未启用"));
       }
       const inline = $("wt-service-badge-inline");
       if (inline) {
-        inline.textContent = enabled ? "已启用" : (pending ? "处理中" : "未启用");
-        inline.dataset.state = enabled ? "ok" : (pending ? "busy" : "idle");
+        inline.textContent = enabled ? "已启用" : (remoteReady ? "远端就绪" : (pending ? "处理中" : "未启用"));
+        inline.dataset.state = anyReady ? "ok" : (pending ? "busy" : "idle");
       }
       const chainNote = $("wt-chain-note");
       if (chainNote) {
@@ -336,7 +340,12 @@
         const r = await fetch(API + "/translate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ segments: [text], source: source, target: target }),
+          body: JSON.stringify({
+            segments: [text],
+            source: source,
+            target: target,
+            model_id: window.getModelPickTarget?.("wt-model-pick") || null,
+          }),
         });
         const data = await r.json().catch(() => null);
         if (!r.ok) {

@@ -84,7 +84,20 @@ const TTS = {
 
     if (modelEl) modelEl.addEventListener("change", () => {
       this._modelId = modelEl.value || "";
+      // 若下方算力模型选择框当前指向了另一种模型，自动切换到匹配该 modelId 的运行中实例
+      const inferPick = document.getElementById("tts-infer-model-pick");
+      if (inferPick && this._modelId) {
+        const curRaw = this._inferTargetRawModelId();
+        if (curRaw && curRaw !== this._modelId) {
+          const matchOpt = Array.from(inferPick.options || []).find(
+            (o) => o.dataset && o.dataset.modelId === this._modelId
+          );
+          inferPick.value = matchOpt ? matchOpt.value : "";
+          try { window.localStorage?.setItem("tts.infer_model_id", inferPick.value || ""); } catch (_) {}
+        }
+      }
       this._applyModelMode();
+      if (this.lastSnap) this.render(this.lastSnap);
     });
     if (voiceEl) voiceEl.addEventListener("change", () => {
       this._updateVoiceHint();
@@ -106,6 +119,34 @@ const TTS = {
     this._catalogPromise = this.loadCatalog();
     // 模型清单与音色清单**并行**拉 —— 两者互不依赖。
     this.loadModels();
+    if (typeof window.loadModelPick === "function") {
+      window.loadModelPick("tts-infer-model-pick", "swcap_text_to_speech", "tts.infer_model_id", {
+        onLoaded: (insts) => {
+          const sig = (insts || []).map((x) => x.target_id || x.model_id).join(",");
+          if (sig !== this._lastInferInstSig) {
+            this._lastInferInstSig = sig;
+            this.loadModels().catch(() => {});
+            const hasHiggs = (insts || []).some(
+              (x) => String(x.model_id || "").toLowerCase().indexOf("higgs") >= 0
+            );
+            if (hasHiggs && (!this._higgsVoices || !this._higgsVoices.length)) {
+              this.loadHiggsCatalog().catch(() => {});
+            }
+          }
+          this._syncTopModelFromInferPick();
+          this._applyModelMode();
+          if (this.lastSnap) this.render(this.lastSnap);
+        },
+      });
+    }
+    const inferPickEl = document.getElementById("tts-infer-model-pick");
+    if (inferPickEl) {
+      inferPickEl.addEventListener("change", () => {
+        this._syncTopModelFromInferPick();
+        this._applyModelMode();
+        if (this.lastSnap) this.render(this.lastSnap);
+      });
+    }
 
     if (volEl && volValEl) {
       volEl.addEventListener("input", () => {
@@ -308,6 +349,7 @@ const TTS = {
           }) || ids[0] || "");
     if (want) el.value = want;
     this._modelId = el.value || "";
+    this._syncTopModelFromInferPick();
     this._applyModelMode();
   },
 
@@ -317,8 +359,29 @@ const TTS = {
     return (this._models || []).find((m) => m.id === id) || null;
   },
 
+  _selectedInferTarget() {
+    return typeof window.getModelPickTarget === "function"
+      ? (window.getModelPickTarget("tts-infer-model-pick") || "")
+      : "";
+  },
+
+  _inferTargetRawModelId() {
+    const t = this._selectedInferTarget();
+    if (!t) return "";
+    const parts = t.split("::");
+    if (parts[0] === "peer" && parts.length >= 3) return parts[2] || "";
+    if (parts[0] === "local" && parts.length >= 2) return parts[1] || "";
+    return t;
+  },
+
   // Higgs Audio v3：音色来自注册表
   _isHiggsMode() {
+    const rawId = this._inferTargetRawModelId();
+    if (rawId) {
+      const matched = (this._models || []).find((x) => x.id === rawId);
+      if (matched) return matched.kind === "higgs_tts";
+      return rawId.toLowerCase().indexOf("higgs") >= 0;
+    }
     const m = this._selectedModel();
     return !!(m && m.kind === "higgs_tts");
   },
@@ -382,6 +445,25 @@ const TTS = {
     return this._emotion || "";
   },
 
+  _syncTopModelFromInferPick() {
+    const rawId = this._inferTargetRawModelId();
+    if (!rawId) return;
+    const modelEl = document.getElementById("tts-model");
+    if (modelEl && Array.from(modelEl.options || []).some((o) => o.value === rawId)) {
+      if (modelEl.value !== rawId) modelEl.value = rawId;
+      this._modelId = rawId;
+    }
+  },
+
+  _hasRunningInferInstance(modelId) {
+    const inferEl = document.getElementById("tts-infer-model-pick");
+    if (!inferEl || inferEl.disabled) return false;
+    const opts = Array.from(inferEl.options || []).filter((o) => o.value);
+    if (!opts.length) return false;
+    if (!modelId) return true;
+    return opts.some((o) => o.dataset && o.dataset.modelId === modelId);
+  },
+
   _applyModelMode() {
     const m = this._selectedModel();
     const voiceField = document.getElementById("tts-voice-field");
@@ -395,9 +477,13 @@ const TTS = {
     const hintEl = document.getElementById("tts-model-hint");
     const voiceHintEl = document.getElementById("tts-voice-hint");
     const isHiggs = this._isHiggsMode();
-    const modeKey = m ? m.id : "";
+    const effectiveRawId = this._inferTargetRawModelId() || (m ? m.id : "");
+    const modeKey = (isHiggs ? "higgs:" : "qwen:") + effectiveRawId;
     if (this._voiceModeKey !== modeKey) {
       this._voiceModeKey = modeKey;
+      if (isHiggs && (!this._higgsVoices || !this._higgsVoices.length)) {
+        this.loadHiggsCatalog().catch(() => {});
+      }
       if (this._voices) this._fillVoices(this._voices);
     }
     if (upBtn) upBtn.textContent = this._uploadBtnLabel();
@@ -405,7 +491,7 @@ const TTS = {
     if (emotionField) emotionField.classList.toggle("hidden", !isHiggs);
     if (licenseNotice) licenseNotice.classList.toggle("hidden", !isHiggs);
     this._applyCloneCopy(isHiggs);
-    if (!m) {
+    if (!m && !effectiveRawId) {
       if (voiceField) voiceField.classList.remove("hidden");
       if (langField) langField.classList.remove("hidden");
       if (cloneSection) cloneSection.classList.remove("hidden");
@@ -415,13 +501,18 @@ const TTS = {
       return;
     }
     if (voiceField) voiceField.classList.remove("hidden");
-    if (langField) langField.classList.toggle("hidden", m.language_preset === false);
+    if (langField) langField.classList.toggle("hidden", isHiggs || (m && m.language_preset === false));
     if (cloneSection) cloneSection.classList.remove("hidden");
     if (recCard) recCard.classList.remove("hidden");
     this._renderUserVoices(this._voices || []);
     if (voiceHintEl) this._updateVoiceHint();
     if (!hintEl) return;
-    if (!m.running) {
+    const modelReady = !!(
+      (m && m.running)
+      || this._hasRunningInferInstance(m ? m.id : "")
+      || this._selectedInferTarget()
+    );
+    if (m && !modelReady) {
       hintEl.textContent = `「${m.label || m.id}」未启用：请到「算力配置」页启用后再生成。`;
       hintEl.style.color = "#dc2626";
     } else {
@@ -980,16 +1071,19 @@ const TTS = {
     }
 
     if (startBtn) {
-      // ⚠️ **选中的模型没启用 ⇒ 不能开始**（2026-12-07 加）—— 能力「就绪」
-      // 只说明**至少有一个** TTS 在跑；选中的那个没跑，点开始只会被后端拒。
+      // ⚠️ 只要本机或局域网存在可用的运行中 TTS 实例（含选「自动」或显式选某节点）即可开始。
+      const inferTarget = this._selectedInferTarget();
+      const inferEl = document.getElementById("tts-infer-model-pick");
+      const hasAnyInferInst = !!(inferEl && !inferEl.disabled && inferEl.options && inferEl.options.length > 1);
       const selModel = this._selectedModel();
-      const modelOff = !!(selModel && selModel.running === false);
-      startBtn.disabled = busyAny || snap.available === false || !capReady || modelOff;
+      const modelOff = !inferTarget && !hasAnyInferInst && !!(selModel && selModel.running === false);
+      const effectiveReady = capReady || !!inferTarget || hasAnyInferInst;
+      startBtn.disabled = busyAny || snap.available === false || !effectiveReady || modelOff;
       startBtn.title = foreignOwner
         ? `语音模型正被「${foreignOwner}」占用，稍后再试`
         : (modelOff
             ? `「${selModel.label || selModel.id}」未启用：请到「算力配置」页启用`
-            : (capReady
+            : (effectiveReady
                 ? ""
                 : (capLoading
                     ? "模型正在加载中，请稍候"
@@ -1097,12 +1191,24 @@ const TTS = {
       }
     }
 
+    const selModel = this._selectedModel();
+    let targetModelId = this._selectedInferTarget();
+    if (!targetModelId && selModel && selModel.running) {
+      // 「算力模型」为自动时，按上方「TTS 模型」优先匹配对应的本机/远端运行实例
+      const inferEl = document.getElementById("tts-infer-model-pick");
+      const matchedOpt = inferEl
+        ? Array.from(inferEl.options || []).find(
+            (o) => o.value && o.dataset && o.dataset.modelId === selModel.id
+          )
+        : null;
+      targetModelId = matchedOpt ? matchedOpt.value : (selModel.id || "");
+    }
     const payload = {
       text,
       language: langEl ? langEl.value : "auto",
       volume: volEl ? Number(volEl.value) / 100 : 0.1,
       play_to: playTo,
-      model_id: this._modelId || "",
+      model_id: targetModelId || "",
     };
     const voice = this._selectedVoice();
     if (this._isHiggsMode()) {

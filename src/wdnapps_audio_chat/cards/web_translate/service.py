@@ -271,9 +271,41 @@ class WebTranslateManager:
 
         # 正在跑的份数（每个实例一个 worker 进程，能同时跑一个推理）
         running = [i for i in mine if i.get("status") == "running"]
-        enabled = bool(running and chain_has_npu)
+        try:
+            remote_running = [
+                r for r in (reg.list_running_by_capability(CAPABILITY) or [])
+                if r.get("is_remote")
+            ]
+        except Exception:  # noqa: BLE001
+            remote_running = []
+        local_enabled = bool(running and chain_has_npu)
+        remote_ready = bool(remote_running)
+        enabled = local_enabled
+        detail = self._detail(enabled, inst_status, installed,
+                              chain_has_npu, len(running), len(slots))
+        if not local_enabled and remote_ready:
+            hosts = sorted({
+                str(r.get("device_name") or r.get("peer_ip") or "远端节点")
+                for r in remote_running
+            })
+            detail = (
+                f"局域网远端 NPU 翻译模型已就绪（{', '.join(hosts)}，共 {len(remote_running)} 份）"
+                " —— 可直接在下方选择远端算力进行翻译，或按需启用本机实例。"
+            )
         return {
             "enabled": enabled,
+            "local_enabled": local_enabled,
+            "remote_ready": remote_ready,
+            "remote_running_count": len(remote_running),
+            "remote_instances": [
+                {
+                    "model_id": r.get("model_id"),
+                    "device_name": r.get("device_name"),
+                    "peer_ip": r.get("peer_ip"),
+                    "npu_index": r.get("npu_index"),
+                }
+                for r in remote_running
+            ],
             "model_id": model_id,
             "capability": CAPABILITY,
             "npu_index": npu_index,
@@ -295,8 +327,7 @@ class WebTranslateManager:
                  "pid": i.get("pid")}
                 for i in mine
             ],
-            "detail": self._detail(enabled, inst_status, installed,
-                                    chain_has_npu, len(running), len(slots)),
+            "detail": detail,
         }
 
     # ------------------------------------------------------------------ #
@@ -399,13 +430,35 @@ class WebTranslateManager:
     # 翻译（给界面上那个「试一下」用）
     # ------------------------------------------------------------------ #
     def translate(self, segments: List[str], source: str = "zh-CN",
-                  target: str = "en") -> Dict[str, Any]:
-        """翻一批文案（走的是**和界面右上角完全同一条**路径）。"""
+                  target: str = "en",
+                  model_id: Optional[str] = None) -> Dict[str, Any]:
+        """翻一批文案；若显式指定了本机或局域网翻译模型目标，则直连该实例执行。"""
         from app.core.translate import (
             QuotaExceeded,
             TranslationError,
             get_translate_service,
         )
+        chosen = (model_id or "").strip() if isinstance(model_id, str) else ""
+        if chosen:
+            from app.core.translate.npu_provider import NpuTranslateProvider
+            provider = NpuTranslateProvider(model_id=chosen)
+            t0 = time.monotonic()
+            try:
+                provider._check_pair(source, target)
+                translations, _misses, perf = provider._translate_many(
+                    list(segments), source, target
+                )
+            except TranslationError as exc:
+                raise RuntimeError(str(exc)) from exc
+            elapsed = round(time.monotonic() - t0, 3)
+            stats: Dict[str, Any] = {
+                "providers": ["npu"],
+                "elapsed_sec": elapsed,
+                "model_id": chosen,
+            }
+            if isinstance(perf, dict) and perf:
+                stats["perf"] = dict(perf)
+            return {"translations": translations, **stats}
         service = get_translate_service()
         try:
             translations, stats = service.translate_segments(segments, source, target)

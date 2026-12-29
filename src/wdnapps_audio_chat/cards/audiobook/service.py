@@ -129,6 +129,8 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "expressiveness": "auto",
     "granularity": "run",
     "run_max_chars": RUN_MAX_CHARS_DEFAULT,
+    "llm_model_id": "",
+    "tts_model_id": "",
     "host_a_voice": "",
     "host_b_voice": "",
     "target_minutes": 0,
@@ -475,8 +477,30 @@ def voice_preview_path(voice_id: str) -> Optional[Path]:
         return None
 
 
-def list_voices() -> List[Dict[str, Any]]:
-    """在本卡可选的音色：注册表里的音色包音色 + 用户克隆（无内置音色）。"""
+def _peer_higgs_base_urls() -> List[str]:
+    urls: List[str] = []
+    try:
+        from app.core.compute.cluster import get_cluster_manager
+        cm = get_cluster_manager()
+        for peer in cm.list_peer_snapshots():
+            if not peer.get("online"):
+                continue
+            has_higgs = any(
+                "higgs" in str(x.get("model_id") or "").lower()
+                for x in (peer.get("instances") or []) + (peer.get("services") or [])
+            )
+            if not has_higgs:
+                continue
+            base = cm.get_peer_base_url(str(peer.get("node_id") or ""))
+            if base and base not in urls:
+                urls.append(base)
+    except Exception:  # noqa: BLE001
+        pass
+    return urls
+
+
+def list_voices(local_only: bool = False) -> List[Dict[str, Any]]:
+    """在本卡可选的音色：本机注册表音色 + 局域网 Higgs 节点音色（本机缺失时自动合并）。"""
     out: List[Dict[str, Any]] = []
     pack = _pack_voices()
     pack_ids = {p["id"] for p in pack}
@@ -500,6 +524,29 @@ def list_voices() -> List[Dict[str, Any]]:
             "tags": [],
             "preview": (VOICE_PREVIEW_API % vid) if safe else "",
         })
+    if local_only:
+        return out
+    seen = {str(v.get("id") or "") for v in out}
+    for base in _peer_higgs_base_urls():
+        try:
+            from app.core.compute.cluster import get_cluster_manager
+            r = get_cluster_manager().infer_http.get(
+                f"{base}/api/audiobook/voices?local_only=1", timeout=(2.0, 4.0)
+            )
+            if not r.ok:
+                continue
+            for pv in ((r.json() or {}).get("voices") or []):
+                if not isinstance(pv, dict):
+                    continue
+                vid = str(pv.get("id") or "").strip()
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                item = dict(pv)
+                item["remote_voice"] = True
+                out.append(item)
+        except Exception:  # noqa: BLE001
+            continue
     return out
 
 
@@ -981,8 +1028,12 @@ _LLM_SYSTEM_JSON = ("你是一个只输出 JSON 的机器。收到请求后直�
                     "不要输出任何思考过程、Thinking Process、解释或代码块。")
 
 
+_THREAD_MODELS = threading.local()
+
+
 def _call_llm(prompt: str, *, max_new_tokens: int = 0,
-              stop_event: Optional[threading.Event] = None) -> str:
+              stop_event: Optional[threading.Event] = None,
+              model_id: Optional[str] = None) -> str:
     from app.core.compute.registry import get_registry
     from app.core.chat.agent import run_chat_with_tools
     from app.core.chat.serial import get_chat_run_lock
@@ -996,13 +1047,23 @@ def _call_llm(prompt: str, *, max_new_tokens: int = 0,
     reg = get_registry()
     sess = None
     last: Optional[Exception] = None
-    for mid in _chat_model_ids():
-        try:
-            sess = reg.get_session_for_model(
-                CHAT_CAPABILITY, mid, include_remote=False)
-            break
-        except RuntimeError as exc:
-            last = exc
+    req_mid = (model_id or getattr(_THREAD_MODELS, "llm_model_id", "") or "").strip()
+    if req_mid:
+        sess = reg.get_session_for_model(
+            CHAT_CAPABILITY, req_mid, include_remote=True)
+    else:
+        for mid in _chat_model_ids():
+            try:
+                sess = reg.get_session_for_model(
+                    CHAT_CAPABILITY, mid, include_remote=True)
+                break
+            except RuntimeError as exc:
+                last = exc
+        if sess is None:
+            try:
+                sess = reg.get_session(CHAT_CAPABILITY, include_remote=True)
+            except RuntimeError as exc:
+                last = exc
     if sess is None:
         raise RuntimeError("功能未启用: %s（请到「算力配置」页启动对话模型）"
                            % CHAT_CAPABILITY) from last
@@ -2395,7 +2456,13 @@ def _analyze_worker(job_id: str, stop_event: threading.Event) -> None:
                 "current": str(info.get("current") or ""),
             })
 
-        script, degraded, reasons = _build_script(job, stop_event, on_progress=_on_progress)
+        _THREAD_MODELS.llm_model_id = str(
+            (job.get("params") or {}).get("llm_model_id") or ""
+        ).strip()
+        try:
+            script, degraded, reasons = _build_script(job, stop_event, on_progress=_on_progress)
+        finally:
+            _THREAD_MODELS.llm_model_id = ""
         if _is_deleted(job_id):
             return
         # 重新分析后脚本变了：旧音频缓存/成品全部失效，避免复用到旧 run
@@ -3367,14 +3434,35 @@ def _tts_models() -> List[dict]:
 
 def _higgs_running() -> bool:
     for m in _tts_models():
-        if m.get("id") == TTS_MODEL_ID:
-            return bool(m.get("running"))
+        if m.get("id") == TTS_MODEL_ID and m.get("running"):
+            return True
+    try:
+        from app.core.compute.registry import peek_registry
+        reg = peek_registry()
+        if reg is not None:
+            handles = reg.list_sessions("swcap_text_to_speech", include_remote=True)
+            if any(getattr(h, "model_id", "") == TTS_MODEL_ID for h in handles):
+                return True
+            if handles:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
     return False
 
 
 def _ensure_higgs_session(wait_sec: float = 60.0,
-                          stop_event: Optional[threading.Event] = None):
+                          stop_event: Optional[threading.Event] = None,
+                          tts_model_id: str = ""):
     from app.core.audio import tts_bridge
+    req_mid = str(tts_model_id or "").strip()
+    if req_mid:
+        from app.core.compute.registry import get_registry
+        raw_sess = get_registry().get_session_for_model(
+            "swcap_text_to_speech", req_mid, include_remote=True)
+        tts_cls = type(tts_bridge.get_session())
+        bound = tts_cls(session=raw_sess)
+        bound._bound_model_id = req_mid
+        return bound
     if not _higgs_running():
         res = tts_bridge.start_model(TTS_MODEL_ID)
         if not res.get("ok"):
@@ -3396,30 +3484,31 @@ def _ensure_higgs_session(wait_sec: float = 60.0,
     for s in sessions:
         if getattr(s, "_bound_model_id", "") == TTS_MODEL_ID:
             return s
-    if len(sessions) == 1 and _higgs_running():
+    if sessions:
         return sessions[0]
     raise RuntimeError(
-        "找不到 higgs-tts 的 TTS 会话（请确认算力页中 higgs-tts 已启动，且没有其他 TTS 实例占用）")
+        "找不到可用的 TTS 会话（请确认算力页中 TTS 模型已启动）")
 
 
 class _SynthJob:
     """run_queued 的 job 载体（按属性读取）。"""
 
-    def __init__(self, text: str, voice: str):
+    def __init__(self, text: str, voice: str, model_id: str = ""):
         self.text = text
         self.language = "auto"
         self.ref_speaker = voice
         self.volume = 0.5
         self.tempo = 1.0
         self.first_window_frames = 0
-        self.model_id = TTS_MODEL_ID
+        self.model_id = str(model_id or "").strip() or TTS_MODEL_ID
         # 情绪 token 已内联进 text ⇒ instruct 必须留空
         self.instruct = ""
 
 
 def _synth_text(session, text: str, voice: str, *,
                 wait_sec: float = 900.0,
-                stop_event: Optional[threading.Event] = None) -> Tuple[np.ndarray, int]:
+                stop_event: Optional[threading.Event] = None,
+                model_id: str = "") -> Tuple[np.ndarray, int]:
     chunks: List[np.ndarray] = []
     rates: List[int] = []
 
@@ -3429,7 +3518,7 @@ def _synth_text(session, text: str, voice: str, *,
             chunks.append(arr)
             rates.append(int(sr))
 
-    job = _SynthJob(text, voice)
+    job = _SynthJob(text, voice, model_id=model_id)
     busy_deadline = time.monotonic() + 90.0
     snap = None
     while True:
@@ -3494,7 +3583,7 @@ def _run_npz_path(job_id: str, ch_idx: int, run_idx: int) -> Path:
     return _job_dir(job_id) / "pcm" / ("ch%03d" % ch_idx) / ("r%04d.npz" % run_idx)
 
 
-def start_synthesis(job_id: str, owner: str = "") -> dict:
+def start_synthesis(job_id: str, owner: str = "", tts_model_id: str = "") -> dict:
     job = _load_job(job_id)
     _require_not_dubbing(job, "有声书合成")
     if owner and job.get("owner") and owner != job.get("owner"):
@@ -3514,9 +3603,10 @@ def start_synthesis(job_id: str, owner: str = "") -> dict:
         raise RuntimeError("脚本尚未生成，请先分析脚本")
     if job.get("status") in ("analyzing",):
         raise RuntimeError("脚本正在分析中")
+    _update_job(job_id, status="synthesizing", error="", synth_started=time.time(),
+                tts_model_id=str(tts_model_id or "").strip())
     if not _start_thread(job_id, _synthesize_worker, "ab-synth-" + job_id):
         raise RuntimeError("任务正在运行中")
-    _update_job(job_id, status="synthesizing", error="", synth_started=time.time())
     return {"ok": True, "job_id": job_id}
 
 
@@ -3560,7 +3650,10 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
         granularity = params.get("granularity") or "run"
         run_max = int(params.get("run_max_chars") or RUN_MAX_CHARS_DEFAULT)
 
-        session = _ensure_higgs_session(stop_event=stop_event)
+        tts_model_id = str(
+            job.get("tts_model_id") or params.get("tts_model_id") or ""
+        ).strip()
+        session = _ensure_higgs_session(stop_event=stop_event, tts_model_id=tts_model_id)
         with _JOBS_LOCK:
             _ACTIVE_SESS[job_id] = session
 
@@ -3605,7 +3698,7 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
             err = ""
             try:
                 pcm, sr = _synth_text(session, text, voice, wait_sec=900.0,
-                                      stop_event=stop_event)
+                                      stop_event=stop_event, model_id=tts_model_id)
                 if stop_event.is_set() or _is_deleted(job_id):
                     raise RuntimeError("已停止")
                 if sr != SAMPLE_RATE:
@@ -3631,7 +3724,7 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
                             p, sr2 = _synth_text(
                                 session, run_text_for_sentences([s], expressiveness),
                                 s.get("voice") or voice, wait_sec=900.0,
-                                stop_event=stop_event)
+                                stop_event=stop_event, model_id=tts_model_id)
                             if stop_event.is_set() or _is_deleted(job_id):
                                 if not _is_deleted(job_id):
                                     _update_job(job_id, status="stopped", error="")

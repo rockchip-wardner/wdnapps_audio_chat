@@ -1225,7 +1225,9 @@ class InterpEngine:
               target_lang: str = "zh-CN",
               ref_speaker: Optional[str] = None,
               volume: Optional[float] = None, source: str = "live",
-              client_id: str = "") -> dict:
+              client_id: str = "",
+              tts_model_id: Optional[str] = None,
+              tr_model_id: Optional[str] = None) -> dict:
         with self._lock:
             # ⚠️⚠️ **记住「这一轮是哪个标签页发起的」**（2026-11-25）——
             #
@@ -1256,6 +1258,8 @@ class InterpEngine:
                 self._ref_speaker = ref_speaker
             if volume is not None:
                 self._volume = float(volume)
+            self._tts_model_id = str(tts_model_id or "").strip()
+            self._tr_model_id = str(tr_model_id or "").strip()
             self._source = source or "live"
             # ⚠️ **预合成模式按来源开**（2026-11-26）——
             #
@@ -1396,8 +1400,9 @@ class InterpEngine:
                 # TTS 卡上跑过（那时 autostart 里有它），也可能是**重启后
                 # 别的路径拉起来的**（那时 autostart 里没有）⇒ 不记的话
                 # 下次重启又没了 ⇒ 语音又走对端板子。
-                if reg.list_sessions(cap, include_remote=False):
-                    self._record_tts_autostart(reg, cap)
+                if reg.list_sessions(cap, include_remote=True):
+                    if reg.list_sessions(cap, include_remote=False):
+                        self._record_tts_autostart(reg, cap)
                     with self._lock:
                         self._tts_ready = True
                     return
@@ -1497,10 +1502,10 @@ class InterpEngine:
         """等本机的 TTS 实例真的 ready（模型加载完）。"""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if reg.list_sessions(cap, include_remote=False):
+            if reg.list_sessions(cap, include_remote=True):
                 return True
             time.sleep(0.5)
-        return bool(reg.list_sessions(cap, include_remote=False))
+        return bool(reg.list_sessions(cap, include_remote=True))
 
     @staticmethod
     def _pick_tts_card(reg, model_id: str) -> int:
@@ -2264,7 +2269,8 @@ class InterpEngine:
             # 没给源语 ⇒ 用 ASR 当前语种
             src = self._current_lang()
         mgr = get_npu_translate_instances()
-        out, _perf = mgr.translate_sentence(text, src, target)
+        tr_mid = str(getattr(self, "_tr_model_id", "") or "").strip() or None
+        out, _perf = mgr.translate_sentence(text, src, target, model_id=tr_mid)
         return str(out or "").strip()
 
     def _current_lang(self) -> str:
@@ -2536,6 +2542,7 @@ class InterpEngine:
                 # decoder 是因果的 ⇒ 首窗不需要未来帧 ⇒ 攒 12 帧即可开声
                 # ⇒ **首声提前 ~1 s**。
                 first_window_frames=INTERP_FIRST_WINDOW_FRAMES,
+                model_id=str(getattr(self, "_tts_model_id", "") or ""),
             )
             # ⚠️ **记下「这段的源话时长」**（按 seq 索引）——
             # 后面跟队列回传的「译文音频时长」配对 ⇒ 算出**长度比** ⇒

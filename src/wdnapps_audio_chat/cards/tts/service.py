@@ -905,7 +905,7 @@ class TtsSession:
         try:
             from app.core.compute.registry import get_registry
             return bool(get_registry().list_sessions(
-                "swcap_text_to_speech", include_remote=False))
+                "swcap_text_to_speech", include_remote=True))
         except Exception:  # noqa: BLE001
             return False
 
@@ -1257,7 +1257,9 @@ class TtsSession:
             except Exception:
                 pass
         self._aplay_writer = None
-        if req.play_to == PLAY_BOTH:
+        if req.play_to == PLAY_BOTH or (
+            req.play_to == PLAY_DEVICE and self._is_remote_request(req)
+        ):
             try:
                 # ⚠️ ``tempo>1`` ⇒ sox 变速管道（sox→aplay）；1.0 ⇒ 原路径。
                 self._aplay_writer = AplayWriter(volume=req.volume,
@@ -1395,7 +1397,7 @@ class TtsSession:
         # ComputeRegistry (算力配置), so we look it up by capability.
         try:
             # ⚠️ **绑定了就停绑定的那份**（同卡多份时不该停到别人头上）。
-            sess = self._resolve_session()
+            sess = self._resolve_session(self._request)
         except RuntimeError:
             sess = None
         if sess is not None:
@@ -1419,24 +1421,26 @@ class TtsSession:
         self._worker = None
         # LLMSession 由 ComputeRegistry 持有并负责释放 —— 这里只停本服务的 worker。
 
+    @staticmethod
+    def _is_remote_request(req: Optional[TTSRequest]) -> bool:
+        """判断本次请求是否将走局域网远端板子推理。"""
+        mid = str(getattr(req, "model_id", "") or "").strip() if req is not None else ""
+        if mid.startswith("peer::"):
+            return True
+        if mid.startswith("local::"):
+            return False
+        try:
+            from app.core.compute.registry import get_registry
+            local = get_registry().list_sessions(
+                SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
+            if mid:
+                return not any(h.model_id == mid for h in local)
+            return not bool(local)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _resolve_session(self, req: Optional[TTSRequest] = None) -> Any:
-        """这一轮该用哪个底层 ``LLMRPCSession``。
-
-        ⚠️ **绑定了就用绑定的**（``self._bound_session``）⇒ 「同卡多份」
-        时每个消费者**各占一份** ⇒ 真能并行。
-        ⚠️ **没绑定就按能力现查**（旧行为）⇒ 语音生成卡、同传队列走这条。
-
-        ⚠️⚠️ **只许本机**（2026-12-01 用户定的原则：**不用远端设备的服务**）
-        ⇒ ``include_remote=False`` ⇒ 本机没有 TTS 就抛「功能未启用」，
-        **绝不**悄悄把活甩给对端板子。
-        ⇒ 理由：PCM 要**过网络**拉回来 ⇒ 又慢又不稳；而且「借用远端设备
-        的服务」本身就不该发生（用户 2026-12-01 明确要求）。
-
-        ⚠️⚠️ **按 model_id 定向**（2026-12-07 加）—— 板子上有两个 TTS ⇒
-        「按能力找」拿到的是**不确定**的那个 ⇒ 带了 ``model_id`` 就按 id 找
-        （``registry.get_session_for_model``）；没带（同传队列 / 数字人等）
-        ⇒ 走老行为。
-        """
+        """这一轮该用哪个底层 ``LLMSession``（支持本机及局域网远端目标）。"""
         if self._bound_session is not None:
             return self._bound_session
         from app.core.compute.registry import get_registry
@@ -1445,9 +1449,9 @@ class TtsSession:
         if model_id:
             return reg.get_session_for_model(
                 SoftwareCapability.TEXT_TO_SPEECH, model_id,
-                include_remote=False)
+                include_remote=True)
         return reg.get_session(
-            SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
+            SoftwareCapability.TEXT_TO_SPEECH, include_remote=True)
 
     def _infer_one(self, req: TTSRequest):
         """Single synchronous TTS inference: ``synthesize, return WAV bytes``.
@@ -1493,9 +1497,13 @@ class TtsSession:
             sess.reset()
             # ``play_to=both`` runs our own aplay via ``AplayWriter``,
             # so we tell the SDK to skip its own (blocking) aplay
-            # path. ``play_to=device`` keeps the SDK's original
-            # behaviour; ``play_to=browser`` already needs ``no_play``.
-            no_play = req.play_to in (PLAY_BROWSER, PLAY_BOTH, PLAY_QUEUE)
+            # path. Remote HTTPS sessions also force ``no_play=True`` so
+            # audio plays on the caller board rather than the remote board.
+            is_remote_sess = (type(sess).__name__ == "RemoteHTTPSession")
+            no_play = (
+                req.play_to in (PLAY_BROWSER, PLAY_BOTH, PLAY_QUEUE)
+                or is_remote_sess
+            )
 
             async def _run() -> TTSResult:
                 kwargs = dict(
@@ -1509,28 +1517,35 @@ class TtsSession:
                     non_streaming_mode=req.non_streaming_mode,
                 )
                 # Higgs：页面选的音色 id（ref_speaker）映射成参考音频 ref_wav
-                #（注册表 <tts_voices>/higgs/<name>.wav）
+                #（注册表 <tts_voices>/higgs/<name>.wav）。
+                # 跨板远端推理时由远端板子按 ref_speaker 解析远端本机音色路径，
+                # 本机无需装有该音色文件。
                 if tts_model_kind(req.model_id) == "higgs_tts":
-                    _hv = (str(getattr(req, "ref_speaker", "") or "").strip()
-                           or higgs_default_voice())
-                    if not _hv:
-                        raise RuntimeError("Higgs 音色注册表为空（请先安装音色包）")
-                    _hp = higgs_voice_ref_path(_hv)
-                    if _hp is None:
-                        raise RuntimeError(f"Higgs 参考音色不可用: {_hv!r}")
-                    kwargs["ref_wav"] = str(_hp)
-                    # 克隆音色的元数据：ref_text（可选）与建音色时选的参考长度
-                    # （4 s → 96000 / 10 s → 240000；文件本身已按该长度落盘）。
-                    _hmeta = higgs_voice_meta(_hv)
-                    _hrt = str(_hmeta.get("ref_text") or "").strip()
-                    if _hrt:
-                        kwargs["ref_text"] = _hrt
-                    try:
-                        _hrs = int(_hmeta.get("ref_seconds") or 0)
-                    except (TypeError, ValueError):
-                        _hrs = 0
-                    if _hrs > 0:
-                        kwargs["ref_seconds"] = _hrs
+                    if is_remote_sess:
+                        _hv = str(getattr(req, "ref_speaker", "") or "").strip()
+                        if _hv:
+                            kwargs["ref_speaker"] = _hv
+                    else:
+                        _hv = (str(getattr(req, "ref_speaker", "") or "").strip()
+                               or higgs_default_voice())
+                        if not _hv:
+                            raise RuntimeError("Higgs 音色注册表为空（请先安装音色包）")
+                        _hp = higgs_voice_ref_path(_hv)
+                        if _hp is None:
+                            raise RuntimeError(f"Higgs 参考音色不可用: {_hv!r}")
+                        kwargs["ref_wav"] = str(_hp)
+                        # 克隆音色的元数据：ref_text（可选）与建音色时选的参考长度
+                        # （4 s → 96000 / 10 s → 240000；文件本身已按该长度落盘）。
+                        _hmeta = higgs_voice_meta(_hv)
+                        _hrt = str(_hmeta.get("ref_text") or "").strip()
+                        if _hrt:
+                            kwargs["ref_text"] = _hrt
+                        try:
+                            _hrs = int(_hmeta.get("ref_seconds") or 0)
+                        except (TypeError, ValueError):
+                            _hrs = 0
+                        if _hrs > 0:
+                            kwargs["ref_seconds"] = _hrs
                 # ⚠️ **首窗帧数**透传给 SDK（0 = SDK 默认 25 帧）。
                 # ⚠️ **必须显式带上** —— 不带的话 SDK 用默认 50 帧 ⇒
                 # 首声要多等 ~1.5 s（同传链路最大的固定延迟）。
@@ -1574,7 +1589,10 @@ class TtsSession:
             # decoder thread produces its first window. ``play_to=
             # device`` skips this path entirely (SDK owns the audio
             # output; no WS feed needed).
-            if req.play_to in (PLAY_BROWSER, PLAY_BOTH, PLAY_QUEUE):
+            if (
+                req.play_to in (PLAY_BROWSER, PLAY_BOTH, PLAY_QUEUE)
+                or self._is_remote_request(req)
+            ):
                 sock_path = (
                     f"/tmp/wdnwebui-tts-{os.getpid()}-{time.time_ns()}.sock"
                 )
@@ -2090,7 +2108,7 @@ def get_session_pool() -> List[TtsSession]:
     try:
         from app.core.compute.registry import get_registry
         handles = get_registry().list_sessions(
-            SoftwareCapability.TEXT_TO_SPEECH, include_remote=False)
+            SoftwareCapability.TEXT_TO_SPEECH, include_remote=True)
     except Exception as exc:  # noqa: BLE001 —— 没有就退回单例
         LOG.debug("tts: 取本机 TTS 实例失败: %s", exc)
         return [get_session()]

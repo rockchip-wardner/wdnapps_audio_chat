@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from wdnapps_audio_chat.cards.audiobook import dubbing as svc_dub
@@ -40,6 +40,8 @@ class CreatePayload(BaseModel):
     host_a_voice: str = ""
     host_b_voice: str = ""
     target_minutes: int = 0
+    llm_model_id: str = ""
+    tts_model_id: str = ""
 
 
 class VoicesPayload(BaseModel):
@@ -56,6 +58,7 @@ class StopPayload(BaseModel):
 class SynthPayload(BaseModel):
     model_config = {"extra": "ignore"}
     owner: str = ""
+    tts_model_id: str = ""
 
 
 class SentenceEmotionPayload(BaseModel):
@@ -94,6 +97,7 @@ class DubbingSynthPayload(BaseModel):
     model_config = {"extra": "ignore"}
     owner: str = ""
     force: bool = False
+    tts_model_id: str = ""
 
 
 class DubbingSentencePayload(BaseModel):
@@ -130,8 +134,8 @@ async def get_info() -> dict:
 
 
 @router.get("/voices")
-async def get_voices() -> dict:
-    voices = svc.list_voices()
+async def get_voices(local_only: bool = False) -> dict:
+    voices = svc.list_voices(local_only=local_only)
     try:
         dub_only = svc_dub.dubbing_voice_ids()
     except Exception:  # noqa: BLE001  读不到预置就不标，前端照旧全显示
@@ -143,13 +147,25 @@ async def get_voices() -> dict:
 
 
 @router.get("/voices/{voice_id}/preview")
-async def get_voice_preview(voice_id: str):
+async def get_voice_preview(voice_id: str, local_only: bool = False):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voice_id or ""):
         raise HTTPException(status_code=400, detail="音色名不合法")
     p = svc.voice_preview_path(voice_id)
-    if p is None:
-        raise HTTPException(status_code=404, detail="该音色没有试听样例")
-    return FileResponse(str(p), media_type="audio/wav")
+    if p is not None:
+        return FileResponse(str(p), media_type="audio/wav")
+    if not local_only:
+        for base in svc._peer_higgs_base_urls():
+            try:
+                from app.core.compute.cluster import get_cluster_manager
+                r = get_cluster_manager().infer_http.get(
+                    f"{base}/api/audiobook/voices/{voice_id}/preview?local_only=1",
+                    timeout=(2.0, 6.0),
+                )
+                if r.ok and r.content:
+                    return Response(content=r.content, media_type="audio/wav")
+            except Exception:  # noqa: BLE001
+                continue
+    raise HTTPException(status_code=404, detail="该音色没有试听样例")
 
 
 @router.get("/emotions")
@@ -286,7 +302,8 @@ async def post_voices(job_id: str, payload: VoicesPayload) -> dict:
 @router.post("/jobs/{job_id}/synthesize")
 async def post_synthesize(job_id: str, payload: SynthPayload) -> dict:
     try:
-        return svc.start_synthesis(job_id, owner=payload.owner)
+        return svc.start_synthesis(job_id, owner=payload.owner,
+                                   tts_model_id=payload.tts_model_id)
     except Exception as exc:  # noqa: BLE001
         raise _http_err(exc) from exc
 
@@ -411,7 +428,8 @@ async def post_dubbing_job(payload: DubbingJobPayload) -> dict:
 @router.post("/jobs/{job_id}/dubbing/synthesize")
 async def post_dubbing_synthesize(job_id: str, payload: DubbingSynthPayload) -> dict:
     try:
-        return svc_dub.start_synthesis(job_id, owner=payload.owner, force=payload.force)
+        return svc_dub.start_synthesis(job_id, owner=payload.owner, force=payload.force,
+                                       tts_model_id=payload.tts_model_id)
     except Exception as exc:  # noqa: BLE001
         raise _http_err(exc) from exc
 

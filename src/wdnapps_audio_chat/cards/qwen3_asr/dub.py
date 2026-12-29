@@ -448,6 +448,7 @@ class DubJob:
     source_name: str
     target_lang: str
     ref_speaker: str = ""
+    tts_model_id: str = ""
     state: str = "pending"          # pending/running/done/error/stopped
     phase: str = ""                 # 人话状态（「识别中」…）
     progress: float = 0.0           # 0..1
@@ -1363,9 +1364,9 @@ class _DubTtsStage:
                     ref_speaker=self._job.ref_speaker,
                     volume=0.6,
                     stats=_st,
-                    # ⚠️⚠️ **指定用哪一份**（O1）—— 绑到**这个线程专属**的
-                    #    worker ⇒ 多个线程 ⇒ 多份 worker ⇒ **真并行**。
-                    session=sess,
+                    model_id=str(getattr(self._job, "tts_model_id", "") or ""),
+                    # ⚠️⚠️ **指定用哪一份**（O1）—— 若用户显式选了目标算力，则走指定 target_id。
+                    session=None if getattr(self._job, "tts_model_id", "") else sess,
                 )
                 _wall = time.time() - _t0
                 arr = np.frombuffer(pcm, dtype="<f4")
@@ -1443,7 +1444,7 @@ class DubEngine:
     # 对外接口
     # ------------------------------------------------------------------ #
     def start(self, *, kind: str, source_path: str, target_lang: str,
-              ref_speaker: str = "") -> Dict[str, Any]:
+              ref_speaker: str = "", tts_model_id: str = "") -> Dict[str, Any]:
         """起一次配音导出。
 
         ⚠️⚠️ **严格互斥**（2026-11-27 用户要求）—— 页面上**有识别在跑**时，
@@ -1507,6 +1508,7 @@ class DubEngine:
                 source_name=src.name,
                 target_lang=(target_lang or "").strip(),
                 ref_speaker=(ref_speaker or "").strip(),
+                tts_model_id=(tts_model_id or "").strip(),
                 state="running",
                 phase="准备中",
                 started_at=time.time(),
@@ -1973,9 +1975,9 @@ class DubEngine:
         deadline = time.time() + _DUB_WAIT_LOCAL_TTS_SEC
         while True:
             try:
-                sessions = reg.list_sessions(cap, include_remote=False)
+                sessions = reg.list_sessions(cap, include_remote=True)
             except Exception as exc:  # noqa: BLE001
-                LOG.debug("dub: 查本机 TTS 实例失败: %s", exc)
+                LOG.debug("dub: 查 TTS 实例失败: %s", exc)
                 sessions = []
             if sessions:
                 return True
@@ -2829,6 +2831,7 @@ class DubEngine:
                 ref_speaker=job.ref_speaker,
                 volume=0.6,
                 stats=_st,
+                model_id=str(getattr(job, "tts_model_id", "") or ""),
             )
             _tts_wall = time.time() - _tts0
             rate = sr

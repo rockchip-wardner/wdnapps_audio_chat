@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -56,6 +57,7 @@ class SendPayload(BaseModel):
     model_config = {"extra": "ignore"}
     text: str = Field(min_length=1, max_length=8192)
     enable_thinking: bool = False
+    model_id: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -80,7 +82,8 @@ async def post_text_chat_send(payload: SendPayload) -> dict:
     svc = get_chat_service()
     try:
         rid = svc.send(payload.text,
-                       enable_thinking=payload.enable_thinking)
+                       enable_thinking=payload.enable_thinking,
+                       model_id=payload.model_id)
     except ValueError as e:
         msg = str(e)
         if "上一条" in msg:

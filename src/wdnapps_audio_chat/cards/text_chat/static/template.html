@@ -51,6 +51,13 @@
             <div class="imb-composer">
               <textarea id="text-chat-input" class="imb-textarea" rows="3"
                         placeholder="输入你的问题…（Cmd/Ctrl + Enter 发送）"></textarea>
+              <div class="wdn-model-pick-row">
+                <label class="wdn-model-pick-label" for="text-chat-model-pick">对话模型</label>
+                <select id="text-chat-model-pick" class="wdn-model-pick"
+                        data-capability="swcap_text_chat">
+                  <option value="">自动 (本机优先)</option>
+                </select>
+              </div>
               <div class="imb-composer-actions">
                 <span class="imb-status-inline" id="text-chat-hint">就绪</span>
                 <button class="vd-btn" id="text-chat-stop-btn" disabled>停止</button>

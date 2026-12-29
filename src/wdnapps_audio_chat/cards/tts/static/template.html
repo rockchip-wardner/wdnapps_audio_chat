@@ -100,6 +100,15 @@
               </div>
             </label>
             <span class="vd-spacer"></span>
+          </div>
+
+          <div class="wdn-model-pick-row">
+            <label class="wdn-model-pick-label" for="tts-infer-model-pick">算力模型</label>
+            <select id="tts-infer-model-pick" class="wdn-model-pick"
+                    data-capability="swcap_text_to_speech"
+                    title="选择本机或局域网内已启动的语音合成算力模型"></select>
+          </div>
+          <div class="tts-controls">
             <button id="tts-start" class="vd-btn vd-btn-primary">开始生成</button>
             <button id="tts-stop"  class="vd-btn" disabled>停止</button>
           </div>

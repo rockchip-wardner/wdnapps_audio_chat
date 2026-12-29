@@ -19,6 +19,7 @@ const TextChat = {
     $("text-chat-send-btn")?.addEventListener("click", () => this.send());
     $("text-chat-stop-btn")?.addEventListener("click", () => this.stop());
     $("text-chat-reset-btn")?.addEventListener("click", () => this.reset());
+    window.loadModelPick?.("text-chat-model-pick", "swcap_text_chat", "text_chat.model_id");
     $("text-chat-input")?.addEventListener("keydown", (e) => {
       // Cmd/Ctrl + Enter sends; plain Enter inserts a newline.
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -220,22 +221,19 @@ const TextChat = {
   },
 
   async _probeCap() {
-    let caps;
+    let insts = [];
     try {
-      const r = await fetch(API_PREFIX + "/compute/capabilities", { cache: "no-store" });
+      const r = await fetch(
+        API_PREFIX + "/compute/instances-by-capability?capability=swcap_text_chat",
+        { cache: "no-store" }
+      );
       if (!r.ok) return;
       const data = await r.json();
-      caps = (data && data.sw_capabilities) || [];
+      insts = (data && Array.isArray(data.instances)) ? data.instances : [];
     } catch (_) {
       return;
     }
-    // 仅当 ComputeRegistry 同时声明了 swcap_text_chat **且已绑定
-    // NPU**(npu_index >= 0)时才认为可用 —— npu_index = -1 表示
-    // peer 远端 / adopted 但未 load,get_session 仍会抛 RuntimeError,
-    // 不应该清 sticky error 让用户误以为可发。
-    const hasTextChat = caps.some(
-      (c) => c && c.type === "swcap_text_chat" && Number(c.npu_index) >= 0
-    );
+    const hasTextChat = insts.length > 0;
     const changed = this._capReady !== hasTextChat;
     this._capReady = hasTextChat;
     if (hasTextChat && this.snapshot && /功能未启用/.test(this.snapshot.error || "")) {
@@ -537,7 +535,11 @@ const TextChat = {
       const r = await fetch(API_PREFIX + "/text-chat/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, enable_thinking: enabled }),
+        body: JSON.stringify({
+          text,
+          enable_thinking: enabled,
+          model_id: window.getModelPickTarget?.("text-chat-model-pick") || null,
+        }),
       });
       if (!r.ok) {
         let detail = "HTTP " + r.status;

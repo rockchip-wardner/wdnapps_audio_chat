@@ -71,8 +71,8 @@ class ReviewPayload(BaseModel):
     items: List[ItemPayload] = Field(default_factory=list)
     #: 图片（base64，可带 data URL 前缀）。空 = 纯文本审查。
     image_b64: str = Field(default="", max_length=16 * 1024 * 1024)
-    #: 用哪个决策模型；不传 = 默认（4B）。
-    model_id: Optional[str] = Field(default=None, max_length=64)
+    #: 用哪个决策模型；不传 = 默认（4B）。支持 local:: / peer:: 跨板 target_id。
+    model_id: Optional[str] = Field(default=None, max_length=256)
 
 
 # --------------------------------------------------------------------------- #

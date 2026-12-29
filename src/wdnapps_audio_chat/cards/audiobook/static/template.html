@@ -257,6 +257,18 @@
                     <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>
                     <span id="ab-estimate">预估：—</span>
                   </div>
+                  <div class="wdn-model-pick-row" data-non-dubbing>
+                    <label class="wdn-model-pick-label" for="ab-llm-model-pick">脚本分析算力模型</label>
+                    <select id="ab-llm-model-pick" class="wdn-model-pick"
+                            data-capability="swcap_text_chat"
+                            title="选择本机或局域网内已启动的对话模型用于分析脚本"></select>
+                  </div>
+                  <div class="wdn-model-pick-row" data-non-dubbing>
+                    <label class="wdn-model-pick-label" for="ab-tts-model-pick">语音合成算力模型</label>
+                    <select id="ab-tts-model-pick" class="wdn-model-pick"
+                            data-capability="swcap_text_to_speech"
+                            title="选择本机或局域网内已启动的语音合成模型"></select>
+                  </div>
                   <div class="ab-actions" data-non-dubbing>
                     <button type="button" class="ab-btn ab-btn-primary" id="ab-create-btn">
                       <svg class="ab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
@@ -268,6 +280,12 @@
                     </button>
                     <button type="button" class="ab-btn ab-btn-ghost" id="ab-stop-btn" disabled><span class="ab-stop-ico" aria-hidden="true"></span>停止</button>
                     <button type="button" class="ab-btn ab-btn-ghost ab-btn-danger" id="ab-clear-btn" disabled>清空任务</button>
+                  </div>
+                  <div class="wdn-model-pick-row" data-scope="dubbing">
+                    <label class="wdn-model-pick-label" for="ab-dub-tts-model-pick">配音合成算力模型</label>
+                    <select id="ab-dub-tts-model-pick" class="wdn-model-pick"
+                            data-capability="swcap_text_to_speech"
+                            title="选择本机或局域网内已启动的语音合成模型"></select>
                   </div>
                   <div class="ab-actions" data-scope="dubbing">
                     <button type="button" class="ab-btn ab-btn-accent" id="ab-dub-synth-btn" disabled>

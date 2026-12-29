@@ -42,6 +42,7 @@ class TranslatePayload(BaseModel):
     segments: List[str] = Field(..., min_length=1, max_length=64)
     source: str = "zh-CN"
     target: str = "en"
+    model_id: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -92,6 +93,9 @@ def post_web_translate_translate(payload: TranslatePayload) -> Dict[str, Any]:
     所以同样是同步端点。
     """
     try:
-        return get_service().translate(payload.segments, payload.source, payload.target)
+        return get_service().translate(
+            payload.segments, payload.source, payload.target,
+            model_id=payload.model_id,
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e

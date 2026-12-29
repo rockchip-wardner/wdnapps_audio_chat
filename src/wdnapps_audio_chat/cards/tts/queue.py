@@ -461,11 +461,9 @@ class TTSJob:
     #: （译文出声的时刻 − 源话开口的时刻）⇒ 这才是用户感受到的那一口。
     src_start_ts: float = 0.0
     #: 源话在**媒体时间轴**上的开口位置（秒；-1 = 不知道）。
-    #:
-    #: ⚠️ **跟播的「播放时钟」靠它** —— 播放线程等播放头走到
-    #: ``src_start_sec`` 才把这一句写进管道 ⇒ **译文跟源话对齐**
-    #: （合成提前跑，播放按源话走 ⇒ 既有缓冲余量，又不滞后）。
     src_start_sec: float = -1.0
+    #: 可选：指定本机或远端 TTS 模型 target_id（空 = 默认）
+    model_id: str = ""
     #: ⚠️ **预合成缓存的键**（2026-11-26）—— 空串 = 不走缓存。
     #:
     #: ⚠️ **为什么需要**：文件 / 视频源是「**后台一直处理**」的 ⇒ ASR、翻译、
@@ -1046,7 +1044,8 @@ class TTSQueue:
                       play_to: str = PLAY_BOTH,
                       first_window_frames: int = 0,
                       cache_key: str = "",
-                      background: bool = False) -> dict:
+                      background: bool = False,
+                      model_id: str = "") -> dict:
         text = (text or "").strip()
         if not text:
             raise ValueError("text 不能为空")
@@ -1081,6 +1080,7 @@ class TTSQueue:
                                 else -1.0),
             cache_key=str(cache_key or ""),
             background=bool(background),
+            model_id=str(model_id or ""),
             created_at=time.time(),
             est_audio_sec=_estimate_audio_sec(text),
         )
@@ -2387,7 +2387,8 @@ def submit_queued(text: str, language: str = "auto",
                   play_to: str = PLAY_BOTH,
                   first_window_frames: int = 0,
                   cache_key: str = "",
-                  background: bool = False) -> dict:
+                  background: bool = False,
+                  model_id: str = "") -> dict:
     """⚠️ ``tempo=None``（默认）⇒ **继承队列当前的变速**；给数值 = 覆盖。
 
     ⚠️ ``cache_key``（2026-11-26）—— 非空 ⇒ 这句进**预合成缓存**：
@@ -2402,7 +2403,8 @@ def submit_queued(text: str, language: str = "auto",
         tempo=tempo, src_end_ts=src_end_ts, src_start_ts=src_start_ts,
         src_start_sec=src_start_sec, stream_id=stream_id,
         play_to=play_to, first_window_frames=first_window_frames,
-        cache_key=cache_key, background=background)
+        cache_key=cache_key, background=background,
+        model_id=model_id)
 
 
 def snapshot() -> dict:

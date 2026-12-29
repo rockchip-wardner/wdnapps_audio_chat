@@ -1309,7 +1309,8 @@ def _apply_cache_hit(job_id: str, script: dict, sig: str,
                       "duration_sec": round(dur, 2)}}
 
 
-def start_synthesis(job_id: str, owner: str = "", force: bool = False) -> dict:
+def start_synthesis(job_id: str, owner: str = "", force: bool = False,
+                    tts_model_id: str = "") -> dict:
     """一键合成配音：缓存优先；force=true 跳过缓存并重做全部句子。"""
     job = svc._load_job(job_id)
     if owner and job.get("owner") and owner != job.get("owner"):
@@ -1351,6 +1352,7 @@ def start_synthesis(job_id: str, owner: str = "", force: bool = False) -> dict:
         synth_started=time.time(),
         force=force,
         signature=sig,
+        tts_model_id=str(tts_model_id or "").strip(),
         files=[],
         report_summary={},
         progress={"total_runs": n, "done_runs": 0, "failed_runs": 0,
@@ -1434,7 +1436,8 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
             prog.update(kw)
             svc._update_job(job_id, progress=prog)
 
-        session = svc._ensure_higgs_session(stop_event=stop_event)
+        tts_model_id = str(job.get("tts_model_id") or "").strip()
+        session = svc._ensure_higgs_session(stop_event=stop_event, tts_model_id=tts_model_id)
         with svc._JOBS_LOCK:
             svc._ACTIVE_SESS[job_id] = session
         valid_voices = svc._valid_voice_ids()
@@ -1470,7 +1473,7 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
             _prog("第 %d/%d 句 · %s" % (seq + 1, total, svc._clip_text(s.get("text") or "", 20)))
             try:
                 pcm, sr = svc._synth_text(session, prompt, voice, wait_sec=900.0,
-                                          stop_event=stop_event)
+                                          stop_event=stop_event, model_id=tts_model_id)
                 if stop_event.is_set() or svc._is_deleted(job_id):
                     raise RuntimeError("已停止")
                 if int(sr) != SAMPLE_RATE:
