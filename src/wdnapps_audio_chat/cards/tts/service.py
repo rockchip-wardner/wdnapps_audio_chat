@@ -1338,7 +1338,14 @@ class TtsSession:
             # Higgs 需要 model_id；空串 = 按能力找第一个 TTS
             model_id=str(getattr(job, "model_id", "") or ""),
             instruct=str(getattr(job, "instruct", "") or ""),
+            non_streaming_mode=bool(getattr(job, "non_streaming_mode", False)),
         )
+        _extra_v = list(getattr(job, "extra_ref_voices", None) or [])
+        if _extra_v:
+            setattr(req, "extra_ref_voices", _extra_v)
+        _hov = getattr(job, "higgs_overrides", None)
+        if isinstance(_hov, dict) and _hov:
+            setattr(req, "higgs_overrides", dict(_hov))
         # ⚠️ sink 必须在 ``start()`` **之前**挂上 —— ``start()`` 会立刻
         # 起 worker 线程，PCM 分片随时可能到。
         self._chunk_sink = sink
@@ -1546,6 +1553,30 @@ class TtsSession:
                             _hrs = 0
                         if _hrs > 0:
                             kwargs["ref_seconds"] = _hrs
+                        _extra_vs = getattr(req, "extra_ref_voices", None) or []
+                        if _extra_vs:
+                            _pre = []
+                            for _ev in _extra_vs:
+                                _ev = str(_ev or "").strip()
+                                if not _ev or _ev == _hv:
+                                    continue
+                                _ep = higgs_voice_ref_path(_ev) or ensure_higgs_voice_local(_ev)
+                                if _ep is None:
+                                    continue
+                                _em = higgs_voice_meta(_ev)
+                                try:
+                                    _ers = int(_em.get("ref_seconds") or 4)
+                                except (TypeError, ValueError):
+                                    _ers = 4
+                                _pre.append([str(_ep), _ers])
+                            if _pre:
+                                kwargs["preencode_refs"] = _pre
+                    _hov = getattr(req, "higgs_overrides", None)
+                    if isinstance(_hov, dict):
+                        for _hk in ("trim_silence", "trim_keep_ms", "max_pause_ms",
+                                    "gap_ms", "para_gap_ms"):
+                            if _hk in _hov and _hov[_hk] is not None:
+                                kwargs[_hk] = _hov[_hk]
                 # ⚠️ **首窗帧数**透传给 SDK（0 = SDK 默认 25 帧）。
                 # ⚠️ **必须显式带上** —— 不带的话 SDK 用默认 50 帧 ⇒
                 # 首声要多等 ~1.5 s（同传链路最大的固定延迟）。

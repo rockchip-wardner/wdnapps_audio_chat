@@ -33,8 +33,9 @@ TTS_MODEL_ID = "higgs-tts"
 TTS_OWNER = "audiobook"
 CHAT_CAPABILITY = "swcap_text_chat"
 SAMPLE_RATE = 24000
-MP3_BITRATE = 64000
+MP3_BITRATE = 128000
 PEAK_TARGET = 0.95
+TARGET_ACTIVE_RMS = 0.13         # 分 run 活跃语音目标 RMS
 GAP_MS = 450
 CHAPTER_GAP_MS = 1000
 RUN_MAX_CHARS_DEFAULT = 300      # 默认控制在约 300 字内，降低长 run prompt 情绪漂移风险
@@ -43,8 +44,8 @@ PODCAST_MARKER_HEAD_CHARS = 600
 PODCAST_EMOTION_WINDOW_CHARS = 450
 
 MEASURED_CHARS_PER_SEC = 5.0
-MEASURED_GEN_RTF = 1.35
-MEASURED_LOAD_SEC = 22.0
+MEASURED_GEN_RTF = 0.85
+MEASURED_LOAD_SEC = 0.0
 # 播客几乎每句一个 run；/estimate 只拿得到字数 ⇒ 按实测 ~40 输入字符/句估算。
 PODCAST_CHARS_PER_RUN = 40
 
@@ -791,14 +792,8 @@ def _split_line_quote_aware(line: str) -> List[str]:
     return out
 
 
-def split_sentences(text: str) -> List[str]:
-    """按 ``。！？!?；;…`` 与换行切句（与 Higgs 后端 ``_SENT_END`` 一致）。
-
-    - 换行是硬边界（标题/段落不跨行合并）；但引号跨行折行时（开引号在本行、
-      闭合引号在后续行）合并为同一句，避免把对白与旁白拆碎。
-    - 引号内标点不切句；闭合引号且引号内容以句末标点结尾时，在闭合引号后切句。
-    - 短句合并只在同一逻辑行内进行，且含引号的句子不合并。
-    """
+def _split_sentences_with_breaks(text: str) -> List[Tuple[str, str]]:
+    """切句并标注句尾边界：'para' 或 'sent'。"""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
 
     def _has_quote(s: str) -> bool:
@@ -818,15 +813,28 @@ def split_sentences(text: str) -> List[str]:
             merged.pop()
         return merged
 
-    result: List[str] = []
+    result: List[Tuple[str, str]] = []
     for line in _logical_lines(text):
         out = _split_line_quote_aware(line)
-        # 单句太长会触发后端对半重切，情绪标签可能错位
         fixed: List[str] = []
         for s in out:
             fixed.extend(_split_long_sentence(s, max_len=150))
-        result.extend(_merge_short(fixed))
-    return [s for s in result if s]
+        line_sents = [s for s in _merge_short(fixed) if s]
+        for idx_l, s in enumerate(line_sents):
+            brk = "para" if idx_l == len(line_sents) - 1 else "sent"
+            result.append((s, brk))
+    return result
+
+
+def split_sentences(text: str) -> List[str]:
+    """按 ``。！？!?；;…`` 与换行切句（与 Higgs 后端 ``_SENT_END`` 一致）。
+
+    - 换行是硬边界（标题/段落不跨行合并）；但引号跨行折行时（开引号在本行、
+      闭合引号在后续行）合并为同一句，避免把对白与旁白拆碎。
+    - 引号内标点不切句；闭合引号且引号内容以句末标点结尾时，在闭合引号后切句。
+    - 短句合并只在同一逻辑行内进行，且含引号的句子不合并。
+    """
+    return [s for s, _brk in _split_sentences_with_breaks(text)]
 
 
 def _split_long_sentence(s: str, max_len: int = 150) -> List[str]:
@@ -885,18 +893,24 @@ def split_chapters(text: str) -> List[dict]:
     _flush()
 
     if headings == 0 or not chapters:
-        sents = split_sentences(text)
+        # 无章标题时按段落分块，仅超长单行退回按句切
+        units: List[str] = []
+        for ln in _logical_lines(text):
+            if len(ln) <= 4000:
+                units.append(ln)
+            else:
+                units.extend(split_sentences(ln))
         chapters = []
         cur: List[str] = []
         total = 0
-        for s in sents:
-            if cur and total + len(s) > 4000:
+        for u in units:
+            if cur and total + len(u) > 4000:
                 chapters.append({"title": "第%d部分" % (len(chapters) + 1),
                                  "text": "\n".join(cur)})
                 cur = []
                 total = 0
-            cur.append(s)
-            total += len(s)
+            cur.append(u)
+            total += len(u)
         if cur:
             chapters.append({"title": "第%d部分" % (len(chapters) + 1),
                              "text": "\n".join(cur)})
@@ -990,6 +1004,32 @@ def _plan_tags(plan: dict) -> str:
         head += prosody_tags([e])
     head += prosody_tags(plan.get("prosody") or [])
     return head
+
+
+def _higgs_run_text(sents: List[dict], expressiveness: str) -> str:
+    """生成送给 Higgs 的推理文本（半角逗号 + 分级停顿标签，不改原文）。"""
+    plans = _sentence_tag_plan(sents, expressiveness)
+    items: List[Tuple[dict, dict, str]] = []
+    for s, plan in zip(sents, plans):
+        raw_t = str(s.get("text") or "").strip()
+        if raw_t:
+            items.append((s, plan, raw_t))
+    parts: List[str] = []
+    n = len(items)
+    for k, (s, plan, raw_t) in enumerate(items):
+        txt = raw_t.replace("，", ",")
+        brk = str(s.get("break_after") or "")
+        core_end = txt.rstrip("”’」』\"')）]】")[-1:]
+        if brk == "para" and core_end and core_end not in "。！？!?；;…—-":
+            txt += "。"
+        tail = ""
+        if k < n - 1:
+            if brk == "para":
+                tail = "<|prosody:long_pause|>"
+            elif brk != "none":
+                tail = "<|prosody:pause|>"
+        parts.append(_plan_tags(plan) + txt + tail)
+    return "".join(parts)
 
 
 def run_text_for_sentences(sents: List[dict], expressiveness: str) -> str:
@@ -1147,12 +1187,17 @@ _EMOTION_SCHEMA = (
 )
 
 _LLM_ASSIGN_PROMPT = """你是配音导演。为下列每个句子分配 speaker、emotion、strength、prosody。
-输入行首的 [旁白] 表示引号外的叙述文字，speaker 必须固定用 narrator；[对白] 表示引号（“…”/「…」/『…』）内的角色对白，speaker 用说话的角色名。若 [对白] 带有「同句旁白：…」提示，说明该旁白与对白来自同一句原文，旁白中出现的人物通常就是说话人（如“楚渊……道：”则 speaker 为楚渊），不要漏看成 narrator。注意：对白开头的名字可能只是被称呼的对象，要结合前文判断真正的说话人；引号内若不是人物对白（如强调、专名），speaker 用 narrator。同一人物用同一名字，无法确定用 speaker1/speaker2。
-emotion 从以下选 1 个：{emotions}
-strength 表示这句话情绪表达的强弱，从 strong / normal / weak 选 1 个：strong=情绪强烈、爆发、高声或激烈冲突；normal=自然叙述；weak=低声、压抑、内心独白、虚弱或低落。
-prosody 从以下选 0-2 个：{prosodies}
-
-句子：
+规则：
+1. 行首 [旁白] 表示引号外叙述，speaker 固定为 narrator；[对白] 表示引号内台词/独白，必须结合前文参考、同句旁白、同句后旁白与下句旁白判断真正说话的角色名。
+2. 对白开头的称呼通常是「被说话对象」（如“张三，还不快住手！”是对张三说话，不是张三在说话），「看向X」「对X说」中 X 也是对象而非说话人，严禁把被称呼者或动作对象误判为 speaker；要看同句旁白、同句后旁白或下句旁白的动作主语（如“黑衣人高声呵斥”“护卫难以置信惊呼”“众人脸色骤变”）。
+3. 只要引号内是人物台词或心里话，必须归属到说话角色（无法确认名字时用原文中文称呼如 护卫/长老/路人/角色1，禁止偷懒归为 narrator）；只有书名、功法名或纯强调词才用 narrator。
+4. 同一人物必须保持同一中文名，优先复用「已知角色」里的名字；除 narrator 外，speaker 必须使用中文，严禁输出任何英文单词或拼音。
+5. [旁白] 叙述句应平稳克制：默认 strength="normal"、prosody=[]，仅在极少数真正高潮爆发句才给 strong，避免频繁加 speed_*/pitch_*；强情绪和语速音高变化主要留给 [对白] 台词。
+emotion 从以下选 1 个：{emotions}（贴合实际语气：呵斥/讥讽/挑衅选 anger/disgust/pride，震惊选 surprise，不要一律填 contemplation）
+strength 从 strong / normal / weak 选 1 个：strong=情绪强烈、爆发、呵斥或激烈冲突；normal=自然叙述；weak=低声、压抑、自语、虚弱或低落。
+prosody 从以下选 0-2 个：{prosodies}（无明显语速/音高变化时给 []）
+{context_block}
+待标注句子：
 {lines}
 
 # 输出格式
@@ -1226,23 +1271,46 @@ def _valid_item(a: dict, *, allow_no_speaker: bool = False) -> Tuple[str, str, L
 
 
 def _assign_audiobook_window(items: List[dict], *, multi_voice: bool,
+                             prev_ctx: Optional[List[dict]] = None,
+                             known_speakers: Optional[List[str]] = None,
                              stop_event=None) -> List[dict]:
     n = len(items)
     def _line(i: int, it: dict) -> str:
         dlg = it.get("dialogue")
         if dlg is True:
+            hints: List[str] = []
             lead = str(it.get("lead") or "").strip()
-            tag = "[对白｜同句旁白：%s] " % lead[-40:] if lead else "[对白] "
+            trail = str(it.get("trail") or "").strip()
+            after = str(it.get("after") or "").strip()
+            if lead:
+                hints.append("同句旁白：%s" % lead[-40:])
+            if trail:
+                hints.append("同句后旁白：%s" % trail[:40])
+            elif after:
+                hints.append("下句旁白：%s" % after[:40])
+            tag = ("[对白｜%s] " % "｜".join(hints)) if hints else "[对白] "
         elif dlg is False:
             tag = "[旁白] "
         else:
             tag = ""
         return "%d. %s%s" % (i + 1, tag, it["text"])
 
+    ctx_parts: List[str] = []
+    if multi_voice and known_speakers:
+        ctx_parts.append("已知角色（优先复用）：" + "、".join(known_speakers[:12]))
+    if prev_ctx:
+        ref_lines = "\n".join(
+            "  - [%s] %s" % (c.get("speaker") or "narrator", str(c.get("text") or "")[:60])
+            for c in prev_ctx[-3:]
+        )
+        ctx_parts.append("前文参考（只读，不要输出到 items）：\n" + ref_lines)
+    context_block = ("\n" + "\n".join(ctx_parts) + "\n") if ctx_parts else ""
+
     lines = "\n".join(_line(i, it) for i, it in enumerate(items))
     prompt = _LLM_ASSIGN_PROMPT.format(
         emotions=", ".join(EMOTIONS),
         prosodies=", ".join(PROSODY_CHOICES),
+        context_block=context_block,
         n=n, lines=lines, schema=_ASSIGN_SCHEMA,
     )
     raw = _call_llm(prompt, stop_event=stop_event)
@@ -1278,6 +1346,24 @@ def _assign_audiobook_window(items: List[dict], *, multi_voice: bool,
     except Exception as exc:  # noqa: BLE001
         _LOG.warning("audiobook LLM assign raw output (%d chars): %r", len(raw), raw[:600])
         raise ValueError("%s | raw=%s" % (exc, raw[:220].replace("\n", " "))) from exc
+
+
+def _assign_audiobook_window_retry(items: List[dict], *, multi_voice: bool,
+                                   prev_ctx: Optional[List[dict]] = None,
+                                   known_speakers: Optional[List[str]] = None,
+                                   stop_event=None) -> List[dict]:
+    """解析/缺项错误重试 1 次；RuntimeError（未启用 / 已停止）不重试。"""
+    try:
+        return _assign_audiobook_window(
+            items, multi_voice=multi_voice, prev_ctx=prev_ctx,
+            known_speakers=known_speakers, stop_event=stop_event)
+    except RuntimeError:
+        raise
+    except ValueError as exc:
+        _LOG.warning("audiobook assign window retry after: %s", str(exc)[:200])
+        return _assign_audiobook_window(
+            items, multi_voice=multi_voice, prev_ctx=prev_ctx,
+            known_speakers=known_speakers, stop_event=stop_event)
 
 
 def _identify_markers(text: str, stop_event=None) -> dict:
@@ -1442,15 +1528,82 @@ _LLM_PROFILE_PROMPT = """你是配音导演。根据原文片段，为每个角�
 
 要求：
 gender 从 男 / 女 / 中性 选 1 个（原文没有明确依据时用 中性）；
-age_group 从 儿童 / 少年 / 青年 / 中年 / 老年 选 1 个；
-identity 用 2–6 个字描述身份（如 主角 / 父亲 / 母亲 / 义妹 / 反派）；
-traits 给 2–4 个气质词（如 倔强、热血、严厉、温婉）；
+age_group 从 儿童 / 少年 / 青年 / 中年 / 老年 选 1 个（原文若明确提到“十三~十七岁/少年/少女”须选 少年；父亲/母亲/长老/师父/前辈等通常选 中年 或 老年）；
+identity 用 2–6 个字描述身份（如 主角 / 父亲 / 母亲 / 义妹 / 反派 / 师父）；
+traits 给 2–4 个气质词，优先从以下音色气质词表中选择：{trait_vocab}；
 evidence 给 1–3 条原文短句，必须逐字摘自上面的片段，不得改写；
 role_category 从 主要角色 / 次要角色 / 特殊 选 1 个。
 只输出 JSON 本身，第一个字符必须是 {{，不要输出任何文字、思考过程或代码块。
 格式：
-{{"profiles":{{"角色名":{{"gender":"男","age_group":"少年","identity":"主角","traits":["倔强","热血"],"evidence":["方才十四岁的孩子"],"role_category":"主要角色"}}}}}}
+{{"profiles":{{"角色名":{{"gender":"男","age_group":"少年","identity":"主角","traits":["率真","沉稳"],"evidence":["方才十四岁的孩子"],"role_category":"主要角色"}}}}}}
 JSON schema：{schema}"""
+
+_NON_TRAIT_TOKENS = {
+    "儿童", "少年", "青年", "中年", "老年", "童", "少女",
+    "电台", "播报", "新闻", "卡通", "机械", "萌兽", "港普", "南方",
+}
+# 角色气质近义词映射
+_TRAIT_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "温婉": ("温柔", "温暖", "柔和", "成熟", "淡雅", "温润"),
+    "慈爱": ("温柔", "温暖", "柔和", "成熟"),
+    "贤惠": ("温柔", "温暖", "成熟", "柔和"),
+    "和蔼": ("温暖", "温润", "柔和", "成熟"),
+    "冷酷": ("冷淡", "沉稳", "霸道", "高管"),
+    "阴险": ("冷淡", "沉稳", "霸道", "高管"),
+    "严厉": ("沉稳", "高管", "霸道", "冷淡"),
+    "威严": ("沉稳", "高管", "霸道", "成熟"),
+    "冷峻": ("冷淡", "沉稳", "精英"),
+    "狠辣": ("冷淡", "霸道", "傲娇", "沉稳"),
+    "嚣张": ("傲娇", "霸道", "少爷", "不羁", "冷淡"),
+    "骄纵": ("傲娇", "少爷", "霸道", "不羁"),
+    "跋扈": ("霸道", "傲娇", "少爷", "冷淡"),
+    "阴冷": ("冷淡", "沉稳", "霸道", "高管"),
+    "嘲讽": ("傲娇", "冷淡", "霸道", "不羁"),
+    "狠毒": ("冷淡", "霸道", "沉稳", "高管"),
+    "狂傲": ("霸道", "不羁", "少爷", "傲娇"),
+    "冷静": ("沉稳", "冷淡", "精英", "高管"),
+    "谦逊": ("温润", "真诚", "温暖", "沉稳"),
+    "傲慢": ("傲娇", "霸道", "少爷", "不羁", "冷淡"),
+    "轻蔑": ("傲娇", "霸道", "冷淡", "不羁"),
+    "狂妄": ("霸道", "不羁", "少爷", "傲娇"),
+    "讥讽": ("傲娇", "霸道", "冷淡", "不羁"),
+    "好斗": ("不羁", "霸道", "傲娇"),
+    "坚韧": ("沉稳", "率真", "真诚", "不羁", "嘴硬"),
+    "倔强": ("嘴硬", "不羁", "率真", "沉稳"),
+    "热血": ("率真", "不羁", "真诚"),
+    "不屈": ("沉稳", "不羁", "率真", "真诚"),
+    "隐忍": ("沉稳", "冷淡", "成熟"),
+    "悲怆": ("沉稳", "冷淡", "抒情"),
+    "沧桑": ("沉稳", "成熟", "老年"),
+    "活泼": ("俏皮", "清脆", "甜心", "纯真"),
+    "调皮": ("俏皮", "甜心", "纯真", "清脆"),
+    "灵动": ("俏皮", "清脆", "清澈", "甜美"),
+    "孝顺": ("真诚", "纯真", "温暖", "率真"),
+    "温和": ("温润", "温柔", "温暖", "柔和"),
+    "霸气": ("霸道", "沉稳", "御姐", "高管"),
+}
+
+
+def _voice_trait_vocab() -> str:
+    """收集音色库气质词表供画像 prompt 对齐。"""
+    toks: List[str] = []
+    seen: set = set()
+    try:
+        for v in list_voices():
+            p = _voice_profile(v)
+            if float(p.get("stability") or 0.0) <= 0.0:
+                continue
+            for t in (p.get("style_tokens") or []):
+                t = str(t or "").strip()
+                if t and t not in _NON_TRAIT_TOKENS and t not in seen:
+                    seen.add(t)
+                    toks.append(t)
+    except Exception:  # noqa: BLE001
+        pass
+    if not toks:
+        toks = ["沉稳", "冷淡", "霸道", "不羁", "傲娇", "精英", "温润",
+                "温柔", "温暖", "成熟", "御姐", "率真", "真诚", "俏皮", "纯真"]
+    return "、".join(toks[:36])
 
 
 def _voice_profile(v: dict) -> dict:
@@ -1488,9 +1641,17 @@ def _voice_profiles() -> Dict[str, dict]:
     return {v["id"]: _voice_profile(v) for v in list_voices()}
 
 
+_MENTION_HINT_WORDS = (
+    "岁", "少年", "少女", "孩童", "小孩", "青年", "中年", "老年", "老人",
+    "父亲", "母亲", "爹", "娘", "长老", "师父", "客卿", "弟子", "妹妹",
+    "哥哥", "大哥", "小姐", "少爷", "夫人", "前辈",
+)
+
+
 def _role_context(roles: Iterable[str], chapters: List[dict]) -> Dict[str, dict]:
-    """每个角色的台词样本（≤3 句）与旁白提及（≤3 句），供画像使用。"""
+    """收集角色台词与旁白提及（优先含年龄/身份线索）。"""
     ctx: Dict[str, dict] = {r: {"lines": [], "mentions": [], "count": 0} for r in roles}
+    all_mentions: Dict[str, List[str]] = {r: [] for r in roles}
     for ch in chapters or []:
         for s in ch.get("sentences") or []:
             spk = s.get("speaker") or "narrator"
@@ -1499,13 +1660,17 @@ def _role_context(roles: Iterable[str], chapters: List[dict]) -> Dict[str, dict]
                 continue
             if spk == "narrator":
                 for name in ctx:
-                    if name != "narrator" and name in text and len(ctx[name]["mentions"]) < 3:
-                        ctx[name]["mentions"].append(text[:120])
+                    if name != "narrator" and name in text and len(all_mentions[name]) < 12:
+                        all_mentions[name].append(text[:120])
                 continue
             c = ctx.setdefault(spk, {"lines": [], "mentions": [], "count": 0})
             c["count"] += 1
             if len(c["lines"]) < 3:
                 c["lines"].append(text[:200])
+    for name, ms in all_mentions.items():
+        hinted = [m for m in ms if any(w in m for w in _MENTION_HINT_WORDS)]
+        plain = [m for m in ms if m not in hinted]
+        ctx[name]["mentions"] = (hinted[:2] + plain)[:4]
     return ctx
 
 
@@ -1600,6 +1765,7 @@ def _profile_speakers(roles: Iterable[str], chapters: List[dict],
         blocks.append("\n".join(seg) or ("【%s】（无台词片段）" % r))
     prompt = _LLM_PROFILE_PROMPT.format(roles="、".join(roles),
                                         lines="\n".join(blocks),
+                                        trait_vocab=_voice_trait_vocab(),
                                         schema=_PROFILE_SCHEMA)
     raw = _call_llm(prompt, stop_event=stop_event)
     obj = _parse_json_loose(raw)
@@ -1640,8 +1806,15 @@ def _trait_score(role: dict, vp: dict) -> float:
         return 0.5
     if not vs:
         return 0.0
-    hit = sum(1 for t in ts if any(t == v or t in v or v in t for v in vs))
-    return min(1.0, hit / float(len(ts)))
+    score = 0.0
+    for t in ts:
+        if any(t == v or t in v or v in t for v in vs):
+            score += 1.0
+            continue
+        syns = _TRAIT_SYNONYMS.get(t)
+        if syns and any(s == v or s in v or v in s for s in syns for v in vs):
+            score += 0.7
+    return min(1.0, score / float(len(ts)))
 
 
 def _distinct_score(vp: dict, f0: Optional[float], assigned: List[tuple]) -> float:
@@ -1698,11 +1871,15 @@ def _reuse_ok(cand: dict, assigned: List[tuple]) -> bool:
 def _score_role(role: dict, cand: dict, assigned: List[tuple]) -> float:
     vp = cand["profile"]
     w = CAST_WEIGHTS
-    return (w["gender"] * _gender_score(role, vp)
-            + w["age"] * _age_score(role, vp)
-            + w["trait"] * _trait_score(role, vp)
-            + w["distinct"] * _distinct_score(vp, cand.get("f0"), assigned)
-            + w["stability"] * float(vp.get("stability") or 0.0))
+    s = (w["gender"] * _gender_score(role, vp)
+         + w["age"] * _age_score(role, vp)
+         + w["trait"] * _trait_score(role, vp)
+         + w["distinct"] * _distinct_score(vp, cand.get("f0"), assigned)
+         + w["stability"] * float(vp.get("stability") or 0.0))
+    # 非旁白角色避开旁白专用声线
+    if role.get("role_category") != "叙述声线" and vp.get("usage") == "旁白":
+        s -= 0.08
+    return max(0.0, min(1.0, s))
 
 
 def _unknown_profile() -> Dict[str, Any]:
@@ -1874,6 +2051,65 @@ def _resolve_voice_map(speakers: List[str], chapters: List[dict], params: dict,
     return mapping, {"mode": mode, "notes": notes}
 
 
+_VOCATIVE_KINSHIP = ("哥", "兄", "弟", "姐", "妹", "叔", "伯", "爷", "姨", "婶", "师父", "长老")
+
+
+def _matches_vocative(head: str, spk: str) -> bool:
+    if not head or not spk or spk == "narrator":
+        return False
+    if head == spk:
+        return True
+    if len(spk) >= 2 and any(head == spk[-1] + suf for suf in _VOCATIVE_KINSHIP):
+        return True
+    return False
+
+
+_VOCATIVE_RE = re.compile(r"^([\u4e00-\u9fff]{1,4})[，,、!！：:]")
+
+
+def _leading_vocative(text: str) -> str:
+    m = _VOCATIVE_RE.match(str(text or "").lstrip("“\"「『‘' "))
+    return m.group(1) if m else ""
+
+
+def _fix_vocative_self_attribution(sents: List[dict], items: List[dict]) -> None:
+    """纠正对白开头称呼与 speaker 冲突的自归属误判。"""
+    if len(sents) != len(items):
+        return
+    uniq_known = list(dict.fromkeys(
+        str(s.get("speaker") or "") for s in sents
+        if s.get("speaker") and s.get("speaker") != "narrator"
+    ))
+    if len(uniq_known) < 2:
+        return
+    for idx, (rec, it) in enumerate(zip(sents, items)):
+        if it.get("dialogue") is not True:
+            continue
+        spk = str(rec.get("speaker") or "")
+        head = _leading_vocative(rec.get("text") or "")
+        if not head or not _matches_vocative(head, spk):
+            continue
+        ctx_blob = " ".join(str(it.get(k) or "") for k in ("lead", "trail", "after"))
+        alt = next((c for c in uniq_known if c != spk and c in ctx_blob), "")
+        if not alt:
+            for back in range(idx - 1, max(-1, idx - 6), -1):
+                bspk = str(sents[back].get("speaker") or "")
+                if bspk and bspk != "narrator" and bspk != spk:
+                    alt = bspk
+                    break
+        if not alt:
+            for back in range(idx - 1, max(-1, idx - 4), -1):
+                if sents[back].get("speaker") == spk:
+                    bhead = _leading_vocative(sents[back].get("text") or "")
+                    if bhead:
+                        alt = next((c for c in uniq_known
+                                    if c != spk and _matches_vocative(bhead, c)), "")
+                    if alt:
+                        break
+        if alt:
+            rec["speaker"] = alt
+
+
 def _build_script(job: dict, stop_event: Optional[threading.Event],
                   on_progress: Optional[Callable[[dict], None]] = None
                   ) -> Tuple[dict, bool, List[str]]:
@@ -1902,6 +2138,7 @@ def _build_script(job: dict, stop_event: Optional[threading.Event],
     total_chars = max(1, sum(len(ch.get("text") or "") for ch in chapters_src))
     done_chars = 0.0
     last_progress = None
+    known_spk_counts: Dict[str, int] = {}
 
     def _emit_progress(frac: float, text: str) -> None:
         nonlocal last_progress
@@ -1922,7 +2159,8 @@ def _build_script(job: dict, stop_event: Optional[threading.Event],
         ch_len = len(ch_text)
         base_frac = done_chars / total_chars
         _emit_progress(base_frac, "第 %d/%d 章 · 正在分句" % (ci, chapters_n))
-        sents_raw = split_sentences(ch_text)
+        sents_pairs = _split_sentences_with_breaks(ch_text)
+        sents_raw = [s for s, _brk in sents_pairs]
         sents: List[dict] = []
         if scenario == "podcast":
             mk = {"valid": False, "host": "", "guest": "", "reason": "对话模型不可用"}
@@ -1990,50 +2228,81 @@ def _build_script(job: dict, stop_event: Optional[threading.Event],
             if use_llm and llm_ok:
                 if multi:
                     items: List[dict] = []
-                    for s in sents_raw:
+                    for s, brk in sents_pairs:
                         segs = split_quote_segments(s) or [(s, False)]
-                        leads: List[str] = []
-                        for seg, is_dialog in segs:
-                            it = {"text": seg, "dialogue": is_dialog}
-                            if is_dialog and leads:
-                                it["lead"] = " ".join(leads)
+                        for k_seg, (seg, is_dialog) in enumerate(segs):
+                            seg_brk = brk if k_seg == len(segs) - 1 else "none"
+                            it: Dict[str, Any] = {"text": seg, "dialogue": is_dialog,
+                                                  "break_after": seg_brk}
+                            if is_dialog:
+                                leads = [x for x, d in segs[:k_seg] if not d]
+                                trails = [x for x, d in segs[k_seg + 1:] if not d]
+                                if leads:
+                                    it["lead"] = " ".join(leads)
+                                if trails:
+                                    it["trail"] = " ".join(trails)
                             items.append(it)
-                            if not is_dialog:
-                                leads.append(seg)
+                    # 独立对白借下句旁白作归属线索
+                    for m_it, it in enumerate(items):
+                        if (it.get("dialogue") is True
+                                and not it.get("lead") and not it.get("trail")
+                                and m_it + 1 < len(items)
+                                and items[m_it + 1].get("dialogue") is False):
+                            it["after"] = items[m_it + 1]["text"][:40]
                 else:
-                    items = [{"text": s} for s in sents_raw]
+                    items = [{"text": s, "break_after": brk} for s, brk in sents_pairs]
                 wins = list(_windows(items, 500))
                 nwin = len(wins)
+                prev_ctx: List[dict] = []
                 for wi, win in enumerate(wins, start=1):
                     if stop_event is not None and stop_event.is_set():
                         raise RuntimeError("已停止")
                     _emit_progress(
                         (done_chars + ch_len * (wi - 1) / nwin) / total_chars,
                         "第 %d/%d 章 · 正在标注第 %d/%d 批" % (ci, chapters_n, wi, nwin))
+                    known_list = [sp for sp, _cnt in sorted(
+                        known_spk_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
                     try:
-                        assigned = _assign_audiobook_window(
-                            win, multi_voice=multi, stop_event=stop_event)
+                        assigned = _assign_audiobook_window_retry(
+                            win, multi_voice=multi, prev_ctx=prev_ctx,
+                            known_speakers=known_list, stop_event=stop_event)
+                        win_recs: List[dict] = []
                         for it, a in zip(win, assigned):
                             rec = dict(a, text=it["text"])
+                            if it.get("break_after"):
+                                rec["break_after"] = it["break_after"]
                             if multi and it.get("dialogue") is False:
                                 rec["speaker"] = "narrator"
+                            elif multi and rec["speaker"] != "narrator":
+                                spk_n = rec["speaker"]
+                                known_spk_counts[spk_n] = known_spk_counts.get(spk_n, 0) + 1
                             sents.append(rec)
+                            win_recs.append(rec)
+                        prev_ctx = win_recs[-3:]
                     except Exception as exc:  # noqa: BLE001
                         msg = str(exc)
                         degraded = True
                         reasons.append("第%d章配音脚本降级: %s" % (ch["idx"], msg[:120]))
                         if "未启用" in msg or "未返回" in msg:
                             llm_ok = False
+                        win_recs = []
                         for it in win:
-                            sents.append({"speaker": "narrator", "emotion": unified,
-                                          "prosody": [], "text": it["text"]})
+                            rec = {"speaker": "narrator", "emotion": unified,
+                                   "prosody": [], "text": it["text"]}
+                            if it.get("break_after"):
+                                rec["break_after"] = it["break_after"]
+                            sents.append(rec)
+                            win_recs.append(rec)
+                        prev_ctx = win_recs[-3:]
                     _emit_progress(
                         (done_chars + ch_len * wi / nwin) / total_chars,
                         "第 %d/%d 章 · 已标注 %d/%d 批" % (ci, chapters_n, wi, nwin))
+                if multi and sents:
+                    _fix_vocative_self_attribution(sents, items)
             else:
-                for s in sents_raw:
+                for s, brk in sents_pairs:
                     sents.append({"speaker": "narrator", "emotion": unified,
-                                  "prosody": [], "text": s})
+                                  "prosody": [], "text": s, "break_after": brk})
 
         if sents:
             for s in sents:
@@ -2045,6 +2314,16 @@ def _build_script(job: dict, stop_event: Optional[threading.Event],
                 else:
                     s.pop("strength", None)
                 pros = [p for p in (s.get("prosody") or []) if p in SENTENCE_PROSODIES][:2]
+                if scenario != "podcast" and (s.get("speaker") or "narrator") == "narrator":
+                    # 旁白仅感叹句保留 strong，并收敛极端倍速
+                    if s.get("strength") == "strong" and "！" not in str(s.get("text") or "") and "!" not in str(s.get("text") or ""):
+                        s["strength"] = "normal"
+                    pros = [
+                        ("speed_fast" if p == "speed_very_fast"
+                         else ("speed_slow" if p == "speed_very_slow" else p))
+                        for p in pros
+                    ]
+                    pros = list(dict.fromkeys(pros))[:2]
                 s["prosody"] = pros
                 if not s.get("speaker"):
                     s["speaker"] = "narrator" if scenario != "podcast" else "A"
@@ -3504,7 +3783,8 @@ def _ensure_higgs_session(wait_sec: float = 60.0,
 class _SynthJob:
     """run_queued 的 job 载体（按属性读取）。"""
 
-    def __init__(self, text: str, voice: str, model_id: str = ""):
+    def __init__(self, text: str, voice: str, model_id: str = "",
+                 extra_ref_voices: Optional[List[str]] = None):
         self.text = text
         self.language = "auto"
         self.ref_speaker = voice
@@ -3514,12 +3794,23 @@ class _SynthJob:
         self.model_id = str(model_id or "").strip() or TTS_MODEL_ID
         # 情绪 token 已内联进 text ⇒ instruct 必须留空
         self.instruct = ""
+        # 离线整段落盘：统一首尾轻裁与分级停顿封顶
+        self.non_streaming_mode = True
+        self.extra_ref_voices = list(extra_ref_voices or [])
+        self.higgs_overrides = {
+            "trim_silence": True,
+            "trim_keep_ms": 60.0,
+            "max_pause_ms": 750.0,
+            "gap_ms": 300.0,
+            "para_gap_ms": 580.0,
+        }
 
 
 def _synth_text(session, text: str, voice: str, *,
                 wait_sec: float = 900.0,
                 stop_event: Optional[threading.Event] = None,
-                model_id: str = "") -> Tuple[np.ndarray, int]:
+                model_id: str = "",
+                extra_ref_voices: Optional[List[str]] = None) -> Tuple[np.ndarray, int]:
     chunks: List[np.ndarray] = []
     rates: List[int] = []
 
@@ -3529,7 +3820,8 @@ def _synth_text(session, text: str, voice: str, *,
             chunks.append(arr)
             rates.append(int(sr))
 
-    job = _SynthJob(text, voice, model_id=model_id)
+    job = _SynthJob(text, voice, model_id=model_id,
+                    extra_ref_voices=extra_ref_voices)
     busy_deadline = time.monotonic() + 90.0
     snap = None
     while True:
@@ -3680,6 +3972,19 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
         total = len(plan)
         synth_started = time.time()
         valid_voices = _valid_voice_ids()
+        fallback_voice = _fallback_default_voice(valid_voices)
+        # 首次推理批量预编码全部待用音色
+        pending_voices: List[str] = []
+        for _ci, _ri, _run in plan:
+            _k = _run_key(_ci, _ri)
+            if (runs_meta.get(_k) or {}).get("status") == "done" and _run_npz_path(job_id, _ci, _ri).is_file():
+                continue
+            _v = _run[0].get("voice") or fallback_voice
+            if _v not in valid_voices:
+                _v = fallback_voice
+            if _v and _v not in pending_voices:
+                pending_voices.append(_v)
+        preencoded_sent = False
 
         for ch_idx, ri, run in plan:
             if stop_event.is_set() or _is_deleted(job_id):
@@ -3698,7 +4003,7 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
                 fb = _fallback_default_voice(valid_voices)
                 _LOG.warning("audiobook: 音色 %r 不在注册表，回落默认音色 %r", voice, fb)
                 voice = fb
-            text = run_text_for_sentences(run, expressiveness)
+            text = _higgs_run_text(run, expressiveness)
             _update_job(job_id, progress={
                 "total_runs": total, "done_runs": done,
                 "failed_runs": len(failed),
@@ -3707,9 +4012,13 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
             pcm: Optional[np.ndarray] = None
             sent_spans: Optional[List[List[int]]] = None
             err = ""
+            extra_vs = ([v for v in pending_voices if v != voice]
+                        if not preencoded_sent else None)
+            preencoded_sent = True
             try:
                 pcm, sr = _synth_text(session, text, voice, wait_sec=900.0,
-                                      stop_event=stop_event, model_id=tts_model_id)
+                                      stop_event=stop_event, model_id=tts_model_id,
+                                      extra_ref_voices=extra_vs)
                 if stop_event.is_set() or _is_deleted(job_id):
                     raise RuntimeError("已停止")
                 if sr != SAMPLE_RATE:
@@ -3733,7 +4042,7 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
                             return
                         try:
                             p, sr2 = _synth_text(
-                                session, run_text_for_sentences([s], expressiveness),
+                                session, _higgs_run_text([s], expressiveness),
                                 s.get("voice") or voice, wait_sec=900.0,
                                 stop_event=stop_event, model_id=tts_model_id)
                             if stop_event.is_set() or _is_deleted(job_id):
@@ -3846,6 +4155,44 @@ def _merge_worker(job_id: str, stop_event: threading.Event) -> None:
                     error="%s: %s" % (type(exc).__name__, exc))
 
 
+def _equalize_run_pcm(arr: np.ndarray, sr: int = SAMPLE_RATE,
+                      target_rms: float = TARGET_ACTIVE_RMS,
+                      peak_ceiling: float = PEAK_TARGET,
+                      fade_ms: float = 10.0) -> np.ndarray:
+    """分 run 响度均衡、软限幅与首尾淡变。"""
+    x = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return x
+    x = x - np.float32(np.mean(x, dtype=np.float64))
+    hop = max(1, int(sr * 0.01))
+    nf = x.size // hop
+    if nf >= 2:
+        fr = np.sqrt(np.mean(x[:nf * hop].reshape(nf, hop).astype(np.float64) ** 2, axis=1))
+        p95 = float(np.percentile(fr, 95))
+        act = fr[fr >= max(1e-4, p95 * 0.10)]
+        active_rms = float(np.sqrt(np.mean(act ** 2))) if act.size else 0.0
+    else:
+        active_rms = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+    if active_rms > 1e-4 and target_rms > 0:
+        gain = float(np.clip(target_rms / active_rms, 0.35, 3.0))
+        x = (x * np.float32(gain)).astype(np.float32)
+    # 软拐点限幅（0.86 -> peak_ceiling）
+    knee = 0.86
+    headroom = max(0.01, float(peak_ceiling) - knee)
+    ax = np.abs(x)
+    over = ax > knee
+    if np.any(over):
+        x[over] = np.sign(x[over]) * (
+            knee + headroom * np.tanh((ax[over] - knee) / headroom)
+        ).astype(np.float32)
+    fade_n = min(int(sr * fade_ms / 1000.0), x.size // 4)
+    if fade_n > 1:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        x[:fade_n] *= ramp
+        x[-fade_n:] *= ramp[::-1]
+    return np.ascontiguousarray(x, dtype=np.float32)
+
+
 def _load_chapter_pcm(job_id: str, ch_idx: int, runs: List[List[dict]]) -> np.ndarray:
     gap = np.zeros(int(SAMPLE_RATE * GAP_MS / 1000.0), dtype=np.float32)
     parts: List[np.ndarray] = []
@@ -3858,6 +4205,7 @@ def _load_chapter_pcm(job_id: str, ch_idx: int, runs: List[List[dict]]) -> np.nd
                 arr = np.asarray(z["pcm"], dtype=np.float32).reshape(-1)
         except Exception:  # noqa: BLE001
             continue
+        arr = _equalize_run_pcm(arr, SAMPLE_RATE)
         if parts:
             parts.append(gap)
         parts.append(arr)
@@ -3867,7 +4215,7 @@ def _load_chapter_pcm(job_id: str, ch_idx: int, runs: List[List[dict]]) -> np.nd
 
 
 def _encode_mp3_stream(chunks: Iterable[np.ndarray], out_path: Path) -> None:
-    """把若干 float32 PCM 片段编码成 24 kHz mono 64 kbps MP3（PyAV，失败退回 sox）。"""
+    """把若干 float32 PCM 片段编码成 24 kHz mono 128 kbps MP3（PyAV，失败退回 sox）。"""
     from app.core.uploads import get_tts_output_root  # noqa: F401
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -3926,7 +4274,7 @@ def _encode_all(job_id: str, script: dict, plan, failed: List[dict],
                                     "runs": len(runs), "missing": True})
             continue
         peak = float(np.max(np.abs(pcm)))
-        factor = (PEAK_TARGET / peak) if peak > 0 else 1.0
+        factor = (PEAK_TARGET / peak) if peak > PEAK_TARGET else 1.0
         pcm_n = (pcm * factor).astype(np.float32)
         out = audio_dir / ("ch%03d.mp3" % ch_idx)
         _encode_mp3_stream([pcm_n], out)
