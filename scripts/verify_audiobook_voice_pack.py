@@ -32,7 +32,6 @@ OLD_IDS = ("ab_mature_m", "ab_sweet_f", "ab_cheer_m", "ab_bright_m", "ab_gentle_
 REMOVED_IDS = tuple("ab_v%02d" % i for i in range(9, 17))
 EXPECT_IDS = ["ab_v%02d" % i for i in range(1, 59) if not (9 <= i <= 16)]
 POOL_OFF_IDS = ("ab_v20", "ab_v36", "ab_v49")
-REF_TEXT = "山风吹过林间，少年抬起头，望着远方的天空，眼中满是坚定的光。"
 PACK_DIR = Path("/userdata/assets/audiobook/voice_pack")
 REG_DIR = Path("/userdata/assets/tts_voices/higgs")
 PREVIEW_DIR = Path("/userdata/assets/tts_voices/higgs_previews")
@@ -104,8 +103,8 @@ def file_checks(svc, host_root: str) -> None:
     rs = {e["id"]: e["ref_seconds"] for e in entries}
     print(f"       ref_seconds 分布: {sorted(set(rs.values()))}")
     if 10 in set(rs.values()):
-        bad_rt = [e["id"] for e in entries if e["ref_seconds"] == 10 and e.get("ref_text") != REF_TEXT]
-        check(not bad_rt, "10 秒参考都带完整 ref_text", str(bad_rt[:5]))
+        bad_rt = [e["id"] for e in entries if e["ref_seconds"] == 10 and len(str(e.get("ref_text") or "").strip()) < 20]
+        check(not bad_rt, "10 秒参考都带完整 ref_text（>=20字）", str(bad_rt[:5]))
     if 4 in set(rs.values()):
         bad_rt4 = [e["id"] for e in entries if e["ref_seconds"] == 4 and e.get("ref_text")]
         check(not bad_rt4, "4 秒参考不带 ref_text（避免文不对音）", str(bad_rt4[:5]))
@@ -147,6 +146,8 @@ def file_checks(svc, host_root: str) -> None:
             meta_bad.append((e["id"], "origin", meta.get("origin")))
         if e.get("ref_text") and meta.get("ref_text") != e.get("ref_text"):
             meta_bad.append((e["id"], "ref_text"))
+        if wav.read_bytes() != (PACK_DIR / e["file"]).read_bytes():
+            meta_bad.append((e["id"], "wav_mismatch"))
     check(not reg_bad, "注册表 50 组 wav+json 齐全", str(reg_bad[:5]))
     check(not meta_bad, "注册表 JSON 与 manifest 一致", str(meta_bad[:5]))
 

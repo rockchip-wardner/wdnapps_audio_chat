@@ -346,8 +346,11 @@ def _install_pack_voice(entry: Dict[str, Any]) -> bool:
     meta = _pack_meta(entry)
     try:
         try:
-            wav_ok = (wav_dst.is_file()
-                      and wav_dst.stat().st_size == src.stat().st_size)
+            st_src = src.stat()
+            st_dst = wav_dst.stat() if wav_dst.is_file() else None
+            wav_ok = (st_dst is not None
+                      and st_dst.st_size == st_src.st_size
+                      and st_dst.st_mtime_ns >= st_src.st_mtime_ns)
         except OSError:
             wav_ok = False
         if wav_ok:
@@ -1028,6 +1031,10 @@ def _higgs_run_text(sents: List[dict], expressiveness: str) -> str:
                 tail = "<|prosody:long_pause|>"
             elif brk != "none":
                 tail = "<|prosody:pause|>"
+        if plan.get("prosody"):
+            plan = dict(plan, prosody=[
+                pr for pr in plan["prosody"] if pr not in ("pitch_high", "pitch_low")
+            ])
         parts.append(_plan_tags(plan) + txt + tail)
     return "".join(parts)
 
@@ -1192,10 +1199,10 @@ _LLM_ASSIGN_PROMPT = """你是配音导演。为下列每个句子分配 speaker
 2. 对白开头的称呼通常是「被说话对象」（如“张三，还不快住手！”是对张三说话，不是张三在说话），「看向X」「对X说」中 X 也是对象而非说话人，严禁把被称呼者或动作对象误判为 speaker；要看同句旁白、同句后旁白或下句旁白的动作主语（如“黑衣人高声呵斥”“护卫难以置信惊呼”“众人脸色骤变”）。
 3. 只要引号内是人物台词或心里话，必须归属到说话角色（无法确认名字时用原文中文称呼如 护卫/长老/路人/角色1，禁止偷懒归为 narrator）；只有书名、功法名或纯强调词才用 narrator。
 4. 同一人物必须保持同一中文名，优先复用「已知角色」里的名字；除 narrator 外，speaker 必须使用中文，严禁输出任何英文单词或拼音。
-5. [旁白] 叙述句应平稳克制：默认 strength="normal"、prosody=[]，仅在极少数真正高潮爆发句才给 strong，避免频繁加 speed_*/pitch_*；强情绪和语速音高变化主要留给 [对白] 台词。
+5. [旁白] 叙述句应平稳克制：默认 strength="normal"、prosody=[]，仅在极少数真正高潮爆发句才给 strong，避免频繁加 speed_*；强情绪和语速变化主要留给 [对白] 台词。
 emotion 从以下选 1 个：{emotions}（贴合实际语气：呵斥/讥讽/挑衅选 anger/disgust/pride，震惊选 surprise，不要一律填 contemplation）
 strength 从 strong / normal / weak 选 1 个：strong=情绪强烈、爆发、呵斥或激烈冲突；normal=自然叙述；weak=低声、压抑、自语、虚弱或低落。
-prosody 从以下选 0-2 个：{prosodies}（无明显语速/音高变化时给 []）
+prosody 从以下选 0-2 个：{prosodies}（无明显语速变化时给 []；避免使用 pitch_high/pitch_low，以免破坏角色克隆音色）
 {context_block}
 待标注句子：
 {lines}
@@ -1215,7 +1222,7 @@ _LLM_EMOTION_PROMPT = """你是播客配音导演。下面每一句的说话人�
 严禁改写、合并、拆分或增删句子，也不要重新分配说话人。
 emotion 从以下选 1 个：{emotions}
 strength 表示这句话情绪表达的强弱，从 strong / normal / weak 选 1 个：strong=情绪强烈、爆发、高声或激烈冲突；normal=自然叙述；weak=低声、压抑、内心独白、虚弱或低落。
-prosody 从以下选 0-2 个：{prosodies}
+prosody 从以下选 0-2 个：{prosodies}（无明显语速变化时给 []，避免使用 pitch_high/pitch_low）
 
 台词：
 {lines}
