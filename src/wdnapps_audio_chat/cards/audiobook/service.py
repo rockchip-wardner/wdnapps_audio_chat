@@ -1020,7 +1020,7 @@ def _higgs_run_text(sents: List[dict], expressiveness: str) -> str:
     parts: List[str] = []
     n = len(items)
     for k, (s, plan, raw_t) in enumerate(items):
-        txt = raw_t.replace("，", ",")
+        txt = raw_t.replace("，", ",").replace("【", "").replace("】", "")
         brk = str(s.get("break_after") or "")
         core_end = txt.rstrip("”’」』\"')）]】")[-1:]
         if brk == "para" and core_end and core_end not in "。！？!?；;…—-":
@@ -2117,6 +2117,137 @@ def _fix_vocative_self_attribution(sents: List[dict], items: List[dict]) -> None
             rec["speaker"] = alt
 
 
+_TARGET_GAZE_RE = re.compile(
+    r"(?:看向|望着|盯着|瞧向|转向|朝|向|对着|对)([^，。！？；：\s]{1,6})"
+)
+_REACT_BEAT_RE = re.compile(
+    r"(?:脸色骤变|脸色大变|惊呼|大骇|愕然|震惊|不敢置信|难以置信|骇然|齐声|厉声|怒喝|喝道)"
+)
+_BEAT_SPEECH_RE = re.compile(
+    r"(?:高声呵斥|呵斥|冷笑|笑道|大笑|轻笑|苦笑|喝道|怒喝|怒道|怒斥|说道|道|问道|叹道|"
+    r"低声道|沉声道|冷声道|轻声道|高声道|开口|惊呼|低呼|喊道|叫道|咆哮|嘶吼|讥讽|嘲讽|"
+    r"冷哼|回应|反问|质问|自语|嘀咕|喃喃|厉声|冷冷道|淡淡道)"
+)
+_BEAT_ACTION_SPLIT_RE = re.compile(
+    r"(?:高声|低声|沉声|冷声|轻声|厉声|难以置信|不敢置信|缓步|缓缓|微微|轻轻|慢慢|冷冷|"
+    r"猛地|突然|冷笑|笑道|大笑|轻笑|苦笑|呵斥|喝道|怒喝|怒道|说道|问道|叹道|惊呼|低呼|"
+    r"喊道|叫道|开口|冷哼|收剑|拔剑|握剑|挥手|抬头|低头|转身|起身|站起|上前|看着|望着|"
+    r"盯着|皱眉|摇头|点头|咬牙|目光|眼中|脸色|嘴角|面色|神色|身形|双手|单手)"
+)
+_BEAT_PREFIX_MOD_RE = re.compile(
+    r"^(?:那(?:名|个|位)?|这(?:名|个|位)?|一(?:名|个|位)?|为首(?:的)?|领头(?:的)?|"
+    r"带头(?:的)?|外姓|内门|外门|黑衣|白衣|青衣|红衣|紫衣|灰衣|中年|年轻|年迈|年长)+"
+)
+_BEAT_STOP_SUBJECTS = frozenset((
+    "他", "她", "它", "我", "你", "其", "此人", "那人", "这人", "众人", "旁人",
+    "人们", "世人", "大家", "有人", "无人", "对方", "来人", "三人", "两人", "一人",
+    "此时", "此刻", "这时", "此时此刻", "就在这时", "话音刚落", "声音", "四周", "周围",
+))
+_STRONG_EMO_RULES = (
+    ("disgust", re.compile(r"讥讽|冷笑|嘲讽|轻蔑|不屑|废人|废物|打废|斩草除根|痴心妄想|不自量力|可笑")),
+    ("anger", re.compile(r"呵斥|怒喝|怒斥|暴怒|咆哮|厉喝|不客气|找死|放肆|混账|滚开")),
+    ("surprise", re.compile(r"惊呼|震惊|骇然|脸色骤变|不可能|什么[？！!?]|怎么会|难以置信")),
+    ("pride", re.compile(r"傲然|狂笑|大笑|哈哈|区区|不过如此|手下败将")),
+    ("determination", re.compile(r"绝不|岂会|终结|踏出|必将|休想|誓")),
+)
+
+
+def _extract_beat_speaker(narr_text: str, require_speech_verb: bool) -> str:
+    """从紧邻对白的旁白动作句提取明确主语（如「客卿冷笑一声：」→「客卿」、「为首弟子高声呵斥」→「弟子」）。"""
+    t = str(narr_text or "").strip()
+    if not t:
+        return ""
+    if require_speech_verb and not _BEAT_SPEECH_RE.search(t):
+        return ""
+    head_clause = re.split(r"[，,。！？!?;；：:]", t)[0].strip()
+    if not head_clause:
+        return ""
+    m = _BEAT_ACTION_SPLIT_RE.search(head_clause)
+    subj = head_clause[:m.start()].strip() if m else ""
+    if not subj or not re.fullmatch(r"[\u4e00-\u9fff]{2,6}", subj):
+        return ""
+    stripped = _BEAT_PREFIX_MOD_RE.sub("", subj).strip()
+    if len(stripped) >= 2:
+        subj = stripped
+    if (not (2 <= len(subj) <= 4)
+            or subj in _BEAT_STOP_SUBJECTS
+            or subj.startswith(("他", "她", "它", "我", "你", "这", "那", "三名", "两名", "几名", "数名"))):
+        return ""
+    return subj
+
+
+def _postprocess_audiobook_dialogues(sents: List[dict], items: List[dict]) -> None:
+    """纠正 4B 模型三类对白误差：旁白提示语主语漏提、指向对象反转、strong 句误回落 contemplation。"""
+    if len(sents) != len(items):
+        return
+    # 0) 优先按紧邻旁白提示语（前句冒号/逗号引语、后句明确说话动词）恢复确定说话人
+    for idx, (rec, it) in enumerate(zip(sents, items)):
+        if it.get("dialogue") is not True:
+            continue
+        txt = str(rec.get("text") or "").strip()
+        if txt.startswith(("《", "【")) and txt.endswith(("》", "】")):
+            continue
+        cand = ""
+        if idx > 0 and items[idx - 1].get("dialogue") is False:
+            pt = str(sents[idx - 1].get("text") or "").strip()
+            pbrk = str(sents[idx - 1].get("break_after") or "")
+            if pbrk == "none" or pt.endswith(("：", ":", "，", ",")):
+                cand = _extract_beat_speaker(pt, require_speech_verb=False)
+        if not cand and idx + 1 < len(sents) and items[idx + 1].get("dialogue") is False:
+            nt = str(sents[idx + 1].get("text") or "").strip()
+            cand = _extract_beat_speaker(nt, require_speech_verb=True)
+        cur_spk = str(rec.get("speaker") or "")
+        if cand and (cur_spk in ("", "narrator") or (cand not in cur_spk and cur_spk not in cand)):
+            rec["speaker"] = cand
+
+    uniq_known = list(dict.fromkeys(
+        str(x.get("speaker") or "") for x in sents
+        if x.get("speaker") and x.get("speaker") != "narrator"
+    ))
+    for idx, (rec, it) in enumerate(zip(sents, items)):
+        if it.get("dialogue") is not True:
+            continue
+        spk = str(rec.get("speaker") or "")
+        # 1) 下句旁白为「众人/来人惊呼/脸色骤变…看向 spk」→ spk 是被看对象而非说话人
+        if spk and spk != "narrator" and len(uniq_known) >= 2 and idx + 1 < len(sents):
+            nxt_it = items[idx + 1]
+            nxt_txt = str(sents[idx + 1].get("text") or "")
+            if (nxt_it.get("dialogue") is False
+                    and _REACT_BEAT_RE.search(nxt_txt)
+                    and any(spk in m.group(1) for m in _TARGET_GAZE_RE.finditer(nxt_txt))
+                    and not nxt_txt.lstrip().startswith(spk)):
+                alt = next((c for c in uniq_known if c != spk and c in nxt_txt), "")
+                if not alt:
+                    for back in range(idx - 1, max(-1, idx - 12), -1):
+                        bspk = str(sents[back].get("speaker") or "")
+                        if bspk and bspk != "narrator" and bspk != spk:
+                            alt = bspk
+                            break
+                if alt:
+                    rec["speaker"] = alt
+                    spk = alt
+        # 2) strong 对白误标默认 contemplation 时，结合台词与邻近旁白动作词纠偏
+        if (spk and spk != "narrator"
+                and rec.get("emotion") == DEFAULT_EMOTION
+                and str(rec.get("strength") or "").strip().lower() == "strong"):
+            prev_n = (str(sents[idx - 1].get("text") or "")
+                      if idx > 0 and items[idx - 1].get("dialogue") is False else "")
+            next_n = (str(sents[idx + 1].get("text") or "")
+                      if idx + 1 < len(sents) and items[idx + 1].get("dialogue") is False else "")
+            blob = " ".join(x for x in (
+                str(rec.get("text") or ""),
+                str(it.get("lead") or ""),
+                str(it.get("trail") or ""),
+                str(it.get("after") or ""),
+                prev_n,
+                next_n,
+            ) if x)
+            for emo, pat in _STRONG_EMO_RULES:
+                if pat.search(blob):
+                    rec["emotion"] = emo
+                    break
+
+
 def _build_script(job: dict, stop_event: Optional[threading.Event],
                   on_progress: Optional[Callable[[dict], None]] = None
                   ) -> Tuple[dict, bool, List[str]]:
@@ -2305,6 +2436,7 @@ def _build_script(job: dict, stop_event: Optional[threading.Event],
                         (done_chars + ch_len * wi / nwin) / total_chars,
                         "第 %d/%d 章 · 已标注 %d/%d 批" % (ci, chapters_n, wi, nwin))
                 if multi and sents:
+                    _postprocess_audiobook_dialogues(sents, items)
                     _fix_vocative_self_attribution(sents, items)
             else:
                 for s, brk in sents_pairs:
@@ -2930,6 +3062,9 @@ def export_script(job_id: str) -> dict:
             pros = [p for p in (s.get("prosody") or []) if p in SENTENCE_PROSODIES]
             if pros:
                 rec["prosody"] = pros
+            brk = str(s.get("break_after") or "").strip()
+            if brk in ("para", "sent", "none"):
+                rec["break_after"] = brk
             sents_out.append(rec)
         chapters_out.append({"idx": ch.get("idx"), "title": ch.get("title") or "",
                              "sentences": sents_out})
@@ -3077,6 +3212,8 @@ def import_script(job_id: str, payload: dict) -> dict:
             cs["expressive"] = up["expressive"]
         else:
             cs.pop("expressive", None)
+        if up.get("break_after"):
+            cs["break_after"] = up["break_after"]
         cs["voice"] = voices[up["speaker"]]["voice"]
     script["voices"] = voices
     _save_json(_job_dir(job_id) / "script.json", script)
@@ -3195,6 +3332,9 @@ def import_script_job(payload: dict, owner: str = "") -> dict:
                 sent["strength"] = stv
             if exp:
                 sent["expressive"] = exp
+            brk = str(es.get("break_after") or "").strip()
+            if brk in ("para", "sent", "none"):
+                sent["break_after"] = brk
             sents.append(sent)
             if spk not in speakers:
                 speakers.append(spk)
@@ -3588,6 +3728,23 @@ def _timeline_sentence(ch_idx: int, ri: int, s: dict, missing: bool,
             "_samples": (s0, s1)}
 
 
+def _run_gap_ms(prev_run: Optional[List[dict]]) -> int:
+    """按上一段末句边界与标点决定 run 间停顿毫秒数（缺边界时保持默认 GAP_MS）。"""
+    if not prev_run:
+        return GAP_MS
+    last = prev_run[-1]
+    core = str(last.get("text") or "").strip()
+    brk = str(last.get("break_after") or "").strip()
+    if brk == "none" or core.endswith(("：", ":", "，", ",")):
+        return 180
+    if brk == "para":
+        core_end = core.rstrip("”’」』\"')）]】")[-1:]
+        if core.endswith("——") or (len(core) <= 10 and core_end not in "。？！?!"):
+            return 800
+        return 680
+    return GAP_MS
+
+
 def _timeline_from_runs(plans: List[Tuple[int, List[List[dict]]]],
                         run_lengths: Dict[str, Optional[int]],
                         run_spans: Optional[Dict[str, Optional[List[List[int]]]]] = None) -> dict:
@@ -3598,14 +3755,13 @@ def _timeline_from_runs(plans: List[Tuple[int, List[List[dict]]]],
     run 级精确；句内优先用 spans，旧任务没有 spans 时退回字数比例估算。
     """
     sr = float(SAMPLE_RATE)
-    gap_samples = int(SAMPLE_RATE * GAP_MS / 1000.0)
     ch_gap_samples = int(SAMPLE_RATE * CHAPTER_GAP_MS / 1000.0)
     chapters_out: List[dict] = []
     merged_cursor = 0
     nonempty = 0
     for ch_idx, runs in plans:
         cursor = 0
-        have_any = False
+        prev_emitted: Optional[List[dict]] = None
         runs_out: List[dict] = []
         sents_out: List[dict] = []
         for ri, run in enumerate(runs):
@@ -3619,11 +3775,11 @@ def _timeline_from_runs(plans: List[Tuple[int, List[List[dict]]]],
                 sents_out.extend(_timeline_sentence(ch_idx, ri, s, True, cursor, cursor, sr)
                                  for s in run)
                 continue
-            if have_any:
-                cursor += gap_samples
+            if prev_emitted is not None:
+                cursor += int(SAMPLE_RATE * _run_gap_ms(prev_emitted) / 1000.0)
+            prev_emitted = run
             start = cursor
             cursor += n
-            have_any = True
             spans = None
             if run_spans:
                 cand = run_spans.get(key)
@@ -3791,7 +3947,8 @@ class _SynthJob:
     """run_queued 的 job 载体（按属性读取）。"""
 
     def __init__(self, text: str, voice: str, model_id: str = "",
-                 extra_ref_voices: Optional[List[str]] = None):
+                 extra_ref_voices: Optional[List[str]] = None,
+                 seed: Optional[int] = None):
         self.text = text
         self.language = "auto"
         self.ref_speaker = voice
@@ -3811,13 +3968,16 @@ class _SynthJob:
             "gap_ms": 300.0,
             "para_gap_ms": 580.0,
         }
+        if seed is not None:
+            self.higgs_overrides["seed"] = int(seed)
 
 
 def _synth_text(session, text: str, voice: str, *,
                 wait_sec: float = 900.0,
                 stop_event: Optional[threading.Event] = None,
                 model_id: str = "",
-                extra_ref_voices: Optional[List[str]] = None) -> Tuple[np.ndarray, int]:
+                extra_ref_voices: Optional[List[str]] = None,
+                seed: Optional[int] = None) -> Tuple[np.ndarray, int]:
     chunks: List[np.ndarray] = []
     rates: List[int] = []
 
@@ -3828,7 +3988,7 @@ def _synth_text(session, text: str, voice: str, *,
             rates.append(int(sr))
 
     job = _SynthJob(text, voice, model_id=model_id,
-                    extra_ref_voices=extra_ref_voices)
+                    extra_ref_voices=extra_ref_voices, seed=seed)
     busy_deadline = time.monotonic() + 90.0
     snap = None
     while True:
@@ -3862,6 +4022,134 @@ def _synth_text(session, text: str, voice: str, *,
     if not np.all(np.isfinite(pcm)):
         raise RuntimeError("音频含 NaN/Inf")
     return pcm.astype(np.float32), sr
+
+
+_QA_MAX_RETRIES = 2
+_QA_BASE_SEED = 1234
+_QA_SEED_STEP = 997
+
+
+def _audio_quality_issue(pcm: np.ndarray, sr: int, plain_chars: int,
+                         n_para_breaks: int = 0) -> Tuple[float, str]:
+    """轻量声学质检：返回 (严重度, 原因)，0.0 表示正常通过。"""
+    x = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    dur = float(x.size) / float(sr or SAMPLE_RATE)
+    if x.size == 0 or dur < 0.12:
+        return 5.0, "音频过短(%.2fs)" % dur
+    hop = max(1, int(sr * 0.02))
+    nf = x.size // hop
+    if nf < 1:
+        return 5.0, "帧数不足"
+    frames = x[:nf * hop].reshape(nf, hop)
+    fr = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+    p95 = float(np.percentile(fr, 95))
+    act_mask = fr >= max(1e-4, p95 * 0.10)
+    arms = float(np.sqrt(np.mean(fr[act_mask] ** 2))) if np.any(act_mask) else 1e-6
+    arms_db = 20.0 * float(np.log10(max(arms, 1e-6)))
+    if arms_db < -29.5:
+        return 4.0, "能量过低(%.1fdB)" % arms_db
+    voiced = frames[act_mask]
+    zcr_med = 0.0
+    if voiced.shape[0] > 0 and voiced.shape[1] > 1:
+        zc = np.mean((voiced[:, :-1] >= 0) != (voiced[:, 1:] >= 0), axis=1) * sr
+        zcr_med = float(np.median(zc))
+    if arms_db > -12.0 and zcr_med < 400.0:
+        return 5.0, "低频轰鸣(%.1fdB/%.0fHz)" % (arms_db, zcr_med)
+    clip_frac = float(np.mean(np.abs(x) >= 0.985))
+    if arms_db > -10.5 or clip_frac > 0.015:
+        return 3.5, "过载爆音(%.1fdB/clip=%.1f%%)" % (arms_db, clip_frac * 100.0)
+    hwin = max(2, int(sr * 0.25))
+    nh = x.size // hwin
+    if nh >= 6:
+        hw = x[:nh * hwin].reshape(nh, hwin)
+        hrms = 20.0 * np.log10(np.sqrt(np.mean(hw.astype(np.float64) ** 2, axis=1) + 1e-12))
+        hzcr = np.mean((hw[:, :-1] >= 0) != (hw[:, 1:] >= 0), axis=1) * sr
+        hiss = (hrms > -40.0) & (hrms < -20.0) & (hzcr > 6500.0)
+        cur_run = max_run = 0
+        for flag in hiss:
+            cur_run = (cur_run + 1) if flag else 0
+            if cur_run > max_run:
+                max_run = cur_run
+        if max_run >= 6:
+            return 3.5, "持续高频底噪(%.2fs)" % (max_run * 0.25)
+    if plain_chars >= 6:
+        min_dur = max(0.45, plain_chars / 10.5)
+        max_dur = max(6.5, plain_chars / 1.50 + n_para_breaks * 0.70)
+        if dur < min_dur:
+            return 3.0, "语速过快疑似漏字(%.2fs/%d字)" % (dur, plain_chars)
+        if dur > max_dur:
+            return 2.5, "时长过长疑似拖拍(%.2fs/%d字)" % (dur, plain_chars)
+    return 0.0, ""
+
+
+def _trim_tail_blip(pcm: np.ndarray, sr: int, last_clause_chars: int) -> np.ndarray:
+    """裁掉句末长静音后残留的孤立短音节/爆音（Higgs AR 尾幻觉）。"""
+    if last_clause_chars < 2:
+        return pcm
+    x = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    hop = max(1, int((sr or SAMPLE_RATE) * 0.02))
+    nf = x.size // hop
+    if nf < 60:  # < 1.2s
+        return x
+    frames = x[:nf * hop].reshape(nf, hop)
+    frms = 20.0 * np.log10(np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12))
+    act = np.where(frms > -35.0)[0]
+    if act.size == 0:
+        return x
+    last_act = int(act[-1])
+    s = last_act
+    while s > 0 and frms[s - 1] > -38.0:
+        s -= 1
+    island_dur = (last_act - s + 1) * 0.02
+    g = s - 1
+    while g >= 0 and frms[g] <= -38.0:
+        g -= 1
+    gap_dur = (s - 1 - g) * 0.02
+    if g >= 0 and island_dur <= 0.18 and gap_dur >= 0.38:
+        keep = min(x.size, (g + 1) * hop + int((sr or SAMPLE_RATE) * 0.03))
+        out = x[:keep].copy()
+        fade = min(out.size, int((sr or SAMPLE_RATE) * 0.015))
+        if fade > 1:
+            out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        return out
+    return x
+
+
+def _synth_run_guarded(session, text: str, voice: str, run: List[dict], *,
+                       wait_sec: float = 900.0,
+                       stop_event: Optional[threading.Event] = None,
+                       model_id: str = "",
+                       extra_ref_voices: Optional[List[str]] = None) -> Tuple[np.ndarray, int]:
+    """带声学质检的离线合成：裁除尾幻觉并在异常时换 seed 自动重试。"""
+    plain_chars = sum(len(re.sub(r"[\s\W_]+", "", str(s.get("text") or ""))) for s in run)
+    n_para = sum(1 for s in run[:-1] if s.get("break_after") == "para")
+    last_txt = str(run[-1].get("text") or "") if run else ""
+    clauses = [re.sub(r"[\s\W_]+", "", c) for c in re.split(r"[，,、：:；;—…\-\s]+", last_txt)]
+    clauses = [c for c in clauses if c]
+    last_clause_chars = len(clauses[-1]) if clauses else 0
+    best_pcm: Optional[np.ndarray] = None
+    best_sr = SAMPLE_RATE
+    best_sev = 1e9
+    for attempt in range(_QA_MAX_RETRIES + 1):
+        seed = None if attempt == 0 else (_QA_BASE_SEED + attempt * _QA_SEED_STEP)
+        pcm, sr = _synth_text(
+            session, text, voice, wait_sec=wait_sec, stop_event=stop_event,
+            model_id=model_id,
+            extra_ref_voices=(extra_ref_voices if attempt == 0 else None),
+            seed=seed,
+        )
+        if stop_event is not None and stop_event.is_set():
+            return pcm, sr
+        pcm = _trim_tail_blip(pcm, sr, last_clause_chars)
+        sev, reason = _audio_quality_issue(pcm, sr, plain_chars, n_para)
+        if sev < best_sev:
+            best_pcm, best_sr, best_sev = pcm, sr, sev
+        if sev <= 0.0:
+            return pcm, sr
+        _LOG.warning("audiobook QA retry (%d/%d) voice=%s seed=%s: %s",
+                     attempt + 1, _QA_MAX_RETRIES + 1, voice, seed or _QA_BASE_SEED, reason)
+    assert best_pcm is not None
+    return best_pcm, best_sr
 
 
 def build_runs(sentences: List[dict], granularity: str, max_chars: int) -> List[List[dict]]:
@@ -4023,9 +4311,9 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
                         if not preencoded_sent else None)
             preencoded_sent = True
             try:
-                pcm, sr = _synth_text(session, text, voice, wait_sec=900.0,
-                                      stop_event=stop_event, model_id=tts_model_id,
-                                      extra_ref_voices=extra_vs)
+                pcm, sr = _synth_run_guarded(session, text, voice, run, wait_sec=900.0,
+                                             stop_event=stop_event, model_id=tts_model_id,
+                                             extra_ref_voices=extra_vs)
                 if stop_event.is_set() or _is_deleted(job_id):
                     raise RuntimeError("已停止")
                 if sr != SAMPLE_RATE:
@@ -4048,9 +4336,9 @@ def _synthesize_worker(job_id: str, stop_event: threading.Event) -> None:
                                 _update_job(job_id, status="stopped", error="")
                             return
                         try:
-                            p, sr2 = _synth_text(
+                            p, sr2 = _synth_run_guarded(
                                 session, _higgs_run_text([s], expressiveness),
-                                s.get("voice") or voice, wait_sec=900.0,
+                                s.get("voice") or voice, [s], wait_sec=900.0,
                                 stop_event=stop_event, model_id=tts_model_id)
                             if stop_event.is_set() or _is_deleted(job_id):
                                 if not _is_deleted(job_id):
@@ -4201,9 +4489,9 @@ def _equalize_run_pcm(arr: np.ndarray, sr: int = SAMPLE_RATE,
 
 
 def _load_chapter_pcm(job_id: str, ch_idx: int, runs: List[List[dict]]) -> np.ndarray:
-    gap = np.zeros(int(SAMPLE_RATE * GAP_MS / 1000.0), dtype=np.float32)
     parts: List[np.ndarray] = []
-    for ri, _run in enumerate(runs):
+    prev_run: Optional[List[dict]] = None
+    for ri, run in enumerate(runs):
         npz = _run_npz_path(job_id, ch_idx, ri)
         if not npz.is_file():
             continue
@@ -4213,9 +4501,12 @@ def _load_chapter_pcm(job_id: str, ch_idx: int, runs: List[List[dict]]) -> np.nd
         except Exception:  # noqa: BLE001
             continue
         arr = _equalize_run_pcm(arr, SAMPLE_RATE)
-        if parts:
-            parts.append(gap)
+        if prev_run is not None:
+            gap_n = int(SAMPLE_RATE * _run_gap_ms(prev_run) / 1000.0)
+            if gap_n > 0:
+                parts.append(np.zeros(gap_n, dtype=np.float32))
         parts.append(arr)
+        prev_run = run
     if not parts:
         return np.zeros(0, dtype=np.float32)
     return np.concatenate(parts)
@@ -4301,7 +4592,14 @@ def _encode_all(job_id: str, script: dict, plan, failed: List[dict],
 
     merged_path = audio_dir / "merged.mp3"
     merged_dur = 0.0
-    if chapter_arrays:
+    if len(chapter_arrays) == 1:
+        only_ch = audio_dir / ("ch%03d.mp3" % chapter_arrays[0][0])
+        if only_ch.is_file():
+            shutil.copyfile(only_ch, merged_path)
+        else:
+            _encode_mp3_stream([chapter_arrays[0][2]], merged_path)
+        merged_dur = chapter_arrays[0][3]
+    elif chapter_arrays:
         gap = np.zeros(int(SAMPLE_RATE * CHAPTER_GAP_MS / 1000.0), dtype=np.float32)
         def _gen():
             first = True

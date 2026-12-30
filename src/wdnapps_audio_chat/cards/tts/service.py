@@ -1574,7 +1574,7 @@ class TtsSession:
                     _hov = getattr(req, "higgs_overrides", None)
                     if isinstance(_hov, dict):
                         for _hk in ("trim_silence", "trim_keep_ms", "max_pause_ms",
-                                    "gap_ms", "para_gap_ms"):
+                                    "gap_ms", "para_gap_ms", "seed"):
                             if _hk in _hov and _hov[_hk] is not None:
                                 kwargs[_hk] = _hov[_hk]
                 # ⚠️ **首窗帧数**透传给 SDK（0 = SDK 默认 25 帧）。

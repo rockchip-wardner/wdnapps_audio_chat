@@ -1037,6 +1037,115 @@ def _http_checks(svc, write: bool = False) -> None:
                     print(f"       清理验证任务失败: {exc}")
 
 
+def _p2_quality_and_pacing_checks(svc) -> None:
+    print("=== 5. P2 质量门禁 / 分级 run 停顿 / 对白后处理 ===")
+    check(svc._run_gap_ms([{"text": "客卿冷笑一声：", "break_after": "none"}]) == 180,
+          "同句冒号引语 gap=180ms")
+    check(svc._run_gap_ms([{"text": "墨渊剑魄", "break_after": "para"}]) == 800,
+          "独立短标题段尾 gap=800ms")
+    check(svc._run_gap_ms([{"text": "普通换段句。", "break_after": "para"}]) == 680,
+          "普通换段 gap=680ms")
+    check(svc._run_gap_ms([{"text": "“什么？！”", "break_after": "para"}]) == 680,
+          "带后引号短对白换段按普通换段 680ms")
+    check(svc._extract_beat_speaker("他们冷笑一声：", True) == "",
+          "复数代词不被误提为角色名")
+    check(svc._run_gap_ms([{"text": "普通句。", "break_after": "sent"}]) == svc.GAP_MS,
+          "普通换句保持默认 GAP_MS")
+    plans = [(1, [
+        [{"i": 0, "speaker": "narrator", "text": "客卿冷笑一声：", "break_after": "none"}],
+        [{"i": 1, "speaker": "客卿", "text": "找死。", "break_after": "para"}],
+        [{"i": 2, "speaker": "narrator", "text": "风雪大作。"}],
+    ])]
+    tl = svc._timeline_from_runs(plans, {"1:0": 24000, "1:1": 24000, "1:2": 24000})
+    rs = tl["chapters"][0]["runs"]
+    check(rs[1]["start_sec"] == 1.18 and rs[2]["start_sec"] == 2.86,
+          "时间轴与分级 run 间停顿对齐(180ms/680ms)", str([(r["start_sec"], r["end_sec"]) for r in rs]))
+
+    sents = [
+        {"speaker": "弟子", "emotion": "contemplation", "strength": "strong", "text": "“你如今废人一个，趁早认清现实。”"},
+        {"speaker": "narrator", "emotion": "disgust", "text": "客卿冷笑一声："},
+        {"speaker": "客卿", "emotion": "contemplation", "strength": "strong", "text": "“今日不妨把你彻底打废，三长老早就想斩草除根。”"},
+        {"speaker": "楚渊", "emotion": "surprise", "strength": "strong", "text": "“什么？！”"},
+        {"speaker": "narrator", "emotion": "awe", "text": "三名来人脸色骤变，难以置信看向楚渊。"},
+    ]
+    items = [
+        {"text": sents[0]["text"], "dialogue": True, "lead": "为首弟子高声呵斥，眼中满是讥讽"},
+        {"text": sents[1]["text"], "dialogue": False},
+        {"text": sents[2]["text"], "dialogue": True},
+        {"text": sents[3]["text"], "dialogue": True},
+        {"text": sents[4]["text"], "dialogue": False},
+    ]
+    svc._postprocess_audiobook_dialogues(sents, items)
+    check(sents[0]["emotion"] == "disgust" and sents[2]["emotion"] == "disgust",
+          "strong+contemplation 纠偏为 disgust", str((sents[0]["emotion"], sents[2]["emotion"])))
+    check(sents[3]["speaker"] != "楚渊", "指向楚渊的惊呼不再错归楚渊", sents[3]["speaker"])
+
+    # 2b) 4B 全部错归单人/旁白时，仍可从旁白提示语恢复弟子/客卿并联动修复惊呼
+    c_sents = [
+        {"speaker": "楚渊", "emotion": "anger", "strength": "strong", "text": "“楚渊，三长老有令，限期三日搬离！”", "break_after": "sent"},
+        {"speaker": "narrator", "emotion": "disgust", "text": "为首弟子高声呵斥，眼中满是讥讽，", "break_after": "none"},
+        {"speaker": "楚渊", "emotion": "bitterness", "text": "“你如今废人一个，趁早认清现实。”", "break_after": "para"},
+        {"speaker": "narrator", "emotion": "contemplation", "text": "客卿冷笑一声：", "break_after": "none"},
+        {"speaker": "narrator", "emotion": "disgust", "text": "“今日不妨把你彻底打废。”", "break_after": "para"},
+        {"speaker": "楚渊", "emotion": "surprise", "strength": "strong", "text": "“什么？！”", "break_after": "para"},
+        {"speaker": "narrator", "emotion": "awe", "text": "三名来人脸色骤变，难以置信看向楚渊。", "break_after": "sent"},
+        {"speaker": "楚渊", "emotion": "anger", "text": "“不可能！”", "break_after": "sent"},
+        {"speaker": "narrator", "emotion": "surprise", "text": "弟子难以置信惊呼。", "break_after": "para"},
+    ]
+    c_items = [{"text": x["text"], "dialogue": x["text"].startswith("“")} for x in c_sents]
+    svc._postprocess_audiobook_dialogues(c_sents, c_items)
+    svc._fix_vocative_self_attribution(c_sents, c_items)
+    check((c_sents[0]["speaker"], c_sents[2]["speaker"], c_sents[4]["speaker"],
+           c_sents[7]["speaker"]) == ("弟子", "弟子", "客卿", "弟子")
+          and c_sents[5]["speaker"] in ("客卿", "弟子"),
+          "4B 单人/旁白塌缩场景按提示语 100% 恢复多角色",
+          str([c_sents[k]["speaker"] for k in (0, 2, 4, 5, 7)]))
+
+    rt = svc._higgs_run_text([
+        {"speaker": "narrator", "emotion": "awe", "prosody": ["pitch_high"],
+         "text": "【墨渊剑诀，上古剑魔残卷】", "break_after": "para"}
+    ], "auto")
+    check("pitch_high" not in rt and "【" not in rt and "】" not in rt,
+          "_higgs_run_text 过滤 pitch_high 与【】", rt)
+
+    t = np.arange(24000 * 3, dtype=np.float32) / 24000.0
+    ok_sig = 0.16 * np.sin(2 * np.pi * 600.0 * t)
+    check(svc._audio_quality_issue(ok_sig, 24000, 12)[0] == 0.0, "正常语音通过质量门禁")
+    check(svc._audio_quality_issue(0.55 * np.sin(2 * np.pi * 90.0 * t), 24000, 12)[0] >= 5.0,
+          "低频轰鸣命中质量门禁")
+    check(svc._audio_quality_issue(0.01 * np.sin(2 * np.pi * 600.0 * t), 24000, 12)[0] >= 4.0,
+          "能量塌陷命中质量门禁")
+    check(svc._audio_quality_issue(ok_sig[:24000], 24000, 30)[0] >= 3.0,
+          "语速过快疑似漏字命中质量门禁")
+    rng = np.random.default_rng(7)
+    hiss_sig = np.concatenate([ok_sig, (0.04 * rng.standard_normal(24000 * 2)).astype(np.float32)])
+    check(svc._audio_quality_issue(hiss_sig, 24000, 18)[0] >= 3.5,
+          "持续高频白噪命中质量门禁")
+    blip_sig = np.concatenate([
+        ok_sig[:24000 * 2],
+        np.zeros(int(24000 * 0.65), dtype=np.float32),
+        (0.45 * np.sin(2 * np.pi * 500.0 * np.arange(int(24000 * 0.12)) / 24000.0)).astype(np.float32),
+    ])
+    trimmed = svc._trim_tail_blip(blip_sig, 24000, 8)
+    check(trimmed.size < int(24000 * 2.15), "句末静音后孤立尾幻觉被裁除", f"{trimmed.size/24000:.2f}s")
+    kept = svc._trim_tail_blip(blip_sig, 24000, 1)
+    check(kept.size == blip_sig.size, "末分句仅1字时保留尾音不误裁")
+    # 确认合成循环已接入 _synth_run_guarded，且失败时换 seed 重试
+    seen_seeds = []
+    orig_st = svc._synth_text
+    def _fake_st(session, text, voice, **kw):
+        seen_seeds.append(kw.get("seed"))
+        return (hiss_sig, 24000) if len(seen_seeds) == 1 else (ok_sig, 24000)
+    svc._synth_text = _fake_st
+    try:
+        got_pcm, _ = svc._synth_run_guarded(None, "测试文本。", "ab_v50", [{"text": "测试文本。", "break_after": "para"}])
+    finally:
+        svc._synth_text = orig_st
+    check(len(seen_seeds) == 2 and seen_seeds[0] is None and seen_seeds[1] == svc._QA_BASE_SEED + svc._QA_SEED_STEP
+          and got_pcm.size == ok_sig.size,
+          "_synth_run_guarded 命中质检后换 seed 自动重试并采用更优结果", str(seen_seeds))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host-root", default=_HOST_ROOT_DEFAULT)
@@ -1054,6 +1163,7 @@ def main() -> int:
     _export_import_checks(svc)
     _find_checks(svc)
     _temp_checks(svc)
+    _p2_quality_and_pacing_checks(svc)
     if args.http or args.http_write:
         _http_checks(svc, write=args.http_write)
     print("\n结果：", "全部通过" if not _FAILED else f"{len(_FAILED)} 项失败")
